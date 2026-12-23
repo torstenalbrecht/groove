@@ -1,0 +1,665 @@
+//! Connects the user interface with Spotify, the player and the database.
+//! The interface sends [`Cmd`]s and receives [`Evt`]s; it never waits for anything.
+
+use crate::api::{Api, LoginNeeded};
+use crate::auth::{self, OAuth, Token};
+use crate::config::{self, Paths, Settings};
+use crate::engine::{Control, Engine, Playback};
+use crate::model::*;
+use crate::plan;
+use crate::store::{Backup, Span, Stats, Store, csv_line};
+use anyhow::{Context, Result, anyhow, bail};
+use eframe::egui::ColorImage;
+use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+use tokio::sync::{Mutex, Semaphore, mpsc, oneshot};
+use tokio::task::JoinHandle;
+
+pub type Emit = Arc<dyn Fn(Evt) + Send + Sync>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    Good,
+    Bad,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Source {
+    Liked,
+    Playlist(String),
+    Album(String),
+}
+
+/// A playlist as the interface currently shows it; edits are checked against it.
+#[derive(Clone)]
+pub struct Shown {
+    pub id: String,
+    pub name: String,
+    pub snapshot: String,
+    pub tracks: Vec<Arc<Track>>,
+}
+
+pub enum Cmd {
+    LoginWeb(String),
+    LoginPlayback,
+    Logout,
+    Library,
+    Open(Source),
+    Artist(String),
+    Search(String),
+    Control(Control),
+    Remove { list: Shown, rows: Vec<usize> },
+    Reorder { list: Shown, target: Vec<usize> },
+    Add { id: String, name: String, tracks: Vec<Arc<Track>>, skip_present: bool },
+    Create { name: String, tracks: Vec<Arc<Track>> },
+    Rename { id: String, name: String },
+    DeletePlaylist { id: String, name: String },
+    StopEdit,
+    Save { uris: Vec<String>, saved: bool },
+    CheckSaved(String),
+    Stats(Span),
+    ClearStats,
+    ExportStats,
+    ExportList { name: String, tracks: Vec<Arc<Track>> },
+    Backups,
+    Restore(i64),
+    Cover(String),
+    Settings(Settings),
+}
+
+pub enum Evt {
+    /// `Some` when the library is reachable.
+    WebLogin(Option<Named>),
+    PlaybackLogin(bool),
+    LoginRunning(bool),
+    /// Stays visible next to the login until the next attempt.
+    LoginFailed(String),
+    Playlists(Vec<Playlist>),
+    Albums(Vec<Album>),
+    Artists(Vec<Artist>),
+    /// One page; `first` starts the list anew.
+    Tracks {
+        source: Source,
+        first: bool,
+        done: bool,
+        snapshot: String,
+        tracks: Vec<Arc<Track>>,
+    },
+    AlbumInfo(Album),
+    ArtistInfo(Artist, Vec<Album>),
+    LoadFailed(String),
+    Found(Box<SearchResult>),
+    /// A playlist or the liked songs were changed (or turned out to be stale).
+    Changed(Source),
+    Edit(Option<(String, usize, usize)>),
+    Saved {
+        uri: String,
+        saved: bool,
+    },
+    Playback(Box<Playback>),
+    Stats(Box<Stats>),
+    Backups(Vec<Backup>),
+    Cover(String, Option<ColorImage>),
+    Notice(Tone, String),
+}
+
+/// Where Spotify lives; the demo and the tests point this at a local stand-in.
+#[derive(Clone)]
+pub struct Endpoints {
+    pub api: String,
+    pub accounts: String,
+    pub silent: bool,
+    /// Shows a login page to the user.
+    pub browser: fn(&str) -> Result<()>,
+}
+
+impl Default for Endpoints {
+    fn default() -> Self {
+        Endpoints {
+            api: "https://api.spotify.com/v1".into(),
+            accounts: "https://accounts.spotify.com".into(),
+            silent: false,
+            browser: open_browser,
+        }
+    }
+}
+
+pub struct Backend {
+    tx: mpsc::UnboundedSender<Cmd>,
+    engine: mpsc::UnboundedSender<Control>,
+}
+
+struct Shared {
+    paths: Paths,
+    settings: RwLock<Settings>,
+    http: reqwest::Client,
+    ends: Endpoints,
+    api: RwLock<Option<Arc<Api>>>,
+    store: Arc<Store>,
+    emit: Emit,
+    engine: mpsc::UnboundedSender<Control>,
+    /// Playlist edits run strictly one after the other.
+    editing: Mutex<()>,
+    stop_edit: AtomicBool,
+    /// Only the newest page request may still deliver.
+    page: AtomicU64,
+    covers: Semaphore,
+}
+
+impl Backend {
+    /// Must be called inside a Tokio runtime.
+    pub fn start(paths: Paths, settings: Settings, ends: Endpoints, emit: Emit) -> Result<Self> {
+        let store = Arc::new(Store::open(&paths.database())?);
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .user_agent(concat!("Groove/", env!("CARGO_PKG_VERSION")))
+            .build()?;
+        let engine = Engine::start(paths.clone(), settings.clone(), store.clone(), emit.clone(), ends.silent);
+        let shared = Arc::new(Shared {
+            paths,
+            settings: RwLock::new(settings),
+            http,
+            ends,
+            api: RwLock::new(None),
+            store,
+            emit,
+            engine: engine.clone(),
+            editing: Mutex::new(()),
+            stop_edit: AtomicBool::new(false),
+            page: AtomicU64::new(0),
+            covers: Semaphore::new(6),
+        });
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(shared.run(rx));
+        Ok(Backend { tx, engine })
+    }
+
+    pub fn send(&self, cmd: Cmd) {
+        let _ = self.tx.send(cmd);
+    }
+
+    /// Stores the running song in the history before the program ends.
+    pub async fn quit(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self.engine.send(Control::Quit(tx)).is_ok() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), rx).await;
+        }
+    }
+}
+
+impl Shared {
+    async fn run(self: Arc<Self>, mut rx: mpsc::UnboundedReceiver<Cmd>) {
+        let paths = self.paths.clone();
+        tokio::task::spawn_blocking(move || prune_covers(&paths));
+        match config::read_json::<Token>(&self.paths.token()) {
+            Some(token) if !self.client_id().is_empty() => {
+                self.use_token(token);
+                self.clone().spawn(|s| async move { s.library().await });
+            }
+            _ => (self.emit)(Evt::WebLogin(None)),
+        }
+        let mut login: Option<JoinHandle<()>> = None;
+        while let Some(cmd) = rx.recv().await {
+            match cmd {
+                Cmd::Control(c) => drop(self.engine.send(c)),
+                Cmd::StopEdit => self.stop_edit.store(true, Ordering::Relaxed),
+                Cmd::LoginWeb(_) | Cmd::LoginPlayback => {
+                    // A second click starts over and frees the port of the first attempt.
+                    if let Some(old) = login.take() {
+                        old.abort();
+                        let _ = old.await;
+                    }
+                    let s = self.clone();
+                    login = Some(tokio::spawn(async move {
+                        (s.emit)(Evt::LoginRunning(true));
+                        let r = match cmd {
+                            Cmd::LoginWeb(id) => s.clone().login_web(id).await,
+                            _ => s.login_playback().await,
+                        };
+                        (s.emit)(Evt::LoginRunning(false));
+                        if let Err(e) = &r {
+                            log::error!("login: {e:#}");
+                            (s.emit)(Evt::LoginFailed(format!("{e:#}")));
+                        }
+                    }));
+                }
+                cmd => self.clone().spawn(|s| s.handle(cmd)),
+            }
+        }
+    }
+
+    fn spawn<F>(self: Arc<Self>, f: impl FnOnce(Arc<Self>) -> F)
+    where
+        F: Future<Output = Result<()>> + Send + 'static,
+    {
+        let s = self.clone();
+        let work = f(self);
+        tokio::spawn(async move {
+            let r = work.await;
+            s.report(r);
+        });
+    }
+
+    fn report(&self, r: Result<()>) {
+        let Err(e) = r else { return };
+        log::error!("{e:#}");
+        if e.downcast_ref::<LoginNeeded>().is_some() {
+            (self.emit)(Evt::WebLogin(None));
+        }
+        self.notice(Tone::Bad, format!("{e:#}"));
+    }
+
+    fn notice(&self, tone: Tone, text: impl Into<String>) {
+        (self.emit)(Evt::Notice(tone, text.into()));
+    }
+
+    fn client_id(&self) -> String {
+        self.settings.read().unwrap().client_id.clone()
+    }
+
+    fn api(&self) -> Result<Arc<Api>> {
+        self.api.read().unwrap().clone().ok_or_else(|| anyhow!(LoginNeeded))
+    }
+
+    // ---- login ------------------------------------------------------------------------------
+
+    fn oauth(&self, client_id: String) -> OAuth {
+        OAuth {
+            http: self.http.clone(),
+            accounts: self.ends.accounts.clone(),
+            client_id,
+            redirect: auth::WEB_API_REDIRECT,
+            scopes: auth::WEB_API_SCOPES,
+        }
+    }
+
+    fn use_token(&self, token: Token) {
+        let api = Api::new(self.ends.api.clone(), self.oauth(self.client_id()), token, self.paths.token());
+        *self.api.write().unwrap() = Some(Arc::new(api));
+    }
+
+    async fn login_web(self: Arc<Self>, id: String) -> Result<()> {
+        let id = id.trim().to_owned();
+        if id.len() != 32 || !id.chars().all(|c| c.is_ascii_hexdigit()) {
+            bail!("Die Client-ID besteht aus 32 Zeichen (0–9, a–f)");
+        }
+        let token = self.oauth(id.clone()).login(self.ends.browser).await?;
+        config::write_json(&self.paths.token(), &token)?;
+        self.settings.write().unwrap().client_id = id;
+        self.use_token(token);
+        log::info!("token received, loading the library");
+        self.library().await
+    }
+
+    async fn login_playback(&self) -> Result<()> {
+        let oauth = OAuth {
+            http: self.http.clone(),
+            accounts: self.ends.accounts.clone(),
+            client_id: librespot_core::SessionConfig::default().client_id,
+            redirect: auth::PLAYBACK_REDIRECT,
+            scopes: auth::PLAYBACK_SCOPES,
+        };
+        let token = oauth.login(self.ends.browser).await?;
+        let _ = self.engine.send(Control::Login(token.access));
+        Ok(())
+    }
+
+    // ---- reading ----------------------------------------------------------------------------
+
+    async fn library(&self) -> Result<()> {
+        let api = self.api()?;
+        let me = api.me().await.inspect_err(|e| (self.emit)(Evt::LoginFailed(format!("{e:#}"))))?;
+        (self.emit)(Evt::WebLogin(Some(me)));
+        (self.emit)(Evt::Playlists(api.playlists().await?));
+        let (albums, artists) = tokio::try_join!(api.saved_albums(), api.followed_artists())?;
+        (self.emit)(Evt::Albums(albums));
+        (self.emit)(Evt::Artists(artists));
+        Ok(())
+    }
+
+    async fn handle(self: Arc<Self>, cmd: Cmd) -> Result<()> {
+        match cmd {
+            Cmd::Library => self.library().await,
+            Cmd::Open(source) => {
+                let ticket = self.page.fetch_add(1, Ordering::Relaxed) + 1;
+                self.page_result(ticket, self.open(source, ticket).await)
+            }
+            Cmd::Artist(id) => {
+                let ticket = self.page.fetch_add(1, Ordering::Relaxed) + 1;
+                let r = async {
+                    let (artist, albums) = self.api()?.artist(&id).await?;
+                    self.deliver(ticket, Evt::ArtistInfo(artist, albums));
+                    Ok(())
+                };
+                self.page_result(ticket, r.await)
+            }
+            Cmd::Search(q) => {
+                let ticket = self.page.fetch_add(1, Ordering::Relaxed) + 1;
+                let r = async {
+                    let found = self.api()?.search(&q).await?;
+                    self.deliver(ticket, Evt::Found(Box::new(found)));
+                    Ok(())
+                };
+                self.page_result(ticket, r.await)
+            }
+            Cmd::Remove { list, rows } => self.edit(&list.id.clone(), self.remove(list, rows)).await,
+            Cmd::Reorder { list, target } => self.edit(&list.id.clone(), self.reorder(list, target)).await,
+            Cmd::Add { id, name, tracks, skip_present } => {
+                self.edit(&id.clone(), self.add(id, name, tracks, skip_present)).await
+            }
+            Cmd::Create { name, tracks } => {
+                let uris = addable(&tracks);
+                self.create(&name, &uris).await?;
+                self.notice(Tone::Good, format!("„{name}“ angelegt"));
+                Ok(())
+            }
+            Cmd::Rename { id, name } => {
+                self.api()?.rename_playlist(&id, &name).await?;
+                self.refresh_playlists().await
+            }
+            Cmd::DeletePlaylist { id, name } => {
+                let mut tracks = Vec::new();
+                let api = self.api()?;
+                // Followed playlists may not be readable; those are not lost by leaving them.
+                if api.playlist_items(&id, |p| tracks.extend(p)).await.is_ok() {
+                    let uris: Vec<String> = tracks.into_iter().map(|t| t.uri).collect();
+                    self.store.add_backup(&id, &name, "Gelöscht", &uris)?;
+                }
+                api.set_saved(&[format!("spotify:playlist:{id}")], false).await?;
+                self.notice(Tone::Good, format!("„{name}“ aus der Bibliothek entfernt"));
+                self.refresh_playlists().await
+            }
+            Cmd::Save { uris, saved } => {
+                self.api()?.set_saved(&uris, saved).await?;
+                for uri in uris {
+                    (self.emit)(Evt::Saved { uri, saved });
+                }
+                (self.emit)(Evt::Changed(Source::Liked));
+                Ok(())
+            }
+            Cmd::CheckSaved(uri) => {
+                let saved = self.api()?.is_saved(&uri).await?;
+                (self.emit)(Evt::Saved { uri, saved });
+                Ok(())
+            }
+            Cmd::Stats(span) => {
+                (self.emit)(Evt::Stats(Box::new(self.store.stats(span)?)));
+                Ok(())
+            }
+            Cmd::ClearStats => {
+                self.store.clear_plays()?;
+                (self.emit)(Evt::Stats(Box::default()));
+                self.notice(Tone::Good, "Hörverlauf gelöscht");
+                Ok(())
+            }
+            Cmd::ExportStats => self.export("Hörverlauf", &self.store.plays_csv()?),
+            Cmd::ExportList { name, tracks } => {
+                let mut csv = String::from("titel,kuenstler,album,laenge_s,hinzugefuegt,isrc,uri\n");
+                for t in tracks {
+                    let line = [
+                        t.name.clone(),
+                        t.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join("; "),
+                        t.album.name.clone(),
+                        (t.duration_ms / 1000).to_string(),
+                        t.added_at.clone().unwrap_or_default(),
+                        t.isrc.clone().unwrap_or_default(),
+                        t.uri.clone(),
+                    ];
+                    csv_line(&mut csv, &line);
+                }
+                self.export(&name, &csv)
+            }
+            Cmd::Backups => {
+                (self.emit)(Evt::Backups(self.store.backups()?));
+                Ok(())
+            }
+            Cmd::Restore(id) => {
+                let (name, at, all) = self.store.backup_uris(id)?;
+                let uris: Vec<String> = all.iter().filter(|u| can_add(u)).cloned().collect();
+                let day = chrono::DateTime::from_timestamp(at, 0)
+                    .map(|d| d.with_timezone(&chrono::Local).format("%d.%m.%Y").to_string())
+                    .unwrap_or_default();
+                let name = format!("{name} (Stand {day})");
+                self.create(&name, &uris).await?;
+                let lost = all.len() - uris.len();
+                let extra = if lost > 0 { format!(", {lost} lokale Dateien fehlen") } else { String::new() };
+                self.notice(Tone::Good, format!("„{name}“ angelegt{extra}"));
+                Ok(())
+            }
+            Cmd::Cover(url) => {
+                let image = self.cover(&url).await.map_err(|e| log::warn!("cover {url}: {e:#}")).ok();
+                (self.emit)(Evt::Cover(url, image));
+                Ok(())
+            }
+            Cmd::Settings(new) => {
+                config::write_json(&self.paths.settings(), &new)?;
+                *self.settings.write().unwrap() = new.clone();
+                let _ = self.engine.send(Control::Settings(new));
+                Ok(())
+            }
+            Cmd::Logout => {
+                *self.api.write().unwrap() = None;
+                let _ = std::fs::remove_file(self.paths.token());
+                let _ = self.engine.send(Control::Logout);
+                (self.emit)(Evt::WebLogin(None));
+                Ok(())
+            }
+            Cmd::Control(_) | Cmd::StopEdit | Cmd::LoginWeb(_) | Cmd::LoginPlayback => {
+                unreachable!("handled by run")
+            }
+        }
+    }
+
+    fn deliver(&self, ticket: u64, evt: Evt) {
+        if self.page.load(Ordering::Relaxed) == ticket {
+            (self.emit)(evt);
+        }
+    }
+
+    fn page_result(&self, ticket: u64, r: Result<()>) -> Result<()> {
+        if let Err(e) = &r {
+            if self.page.load(Ordering::Relaxed) != ticket {
+                return Ok(()); // The user has moved on, so has the error.
+            }
+            (self.emit)(Evt::LoadFailed(format!("{e:#}")));
+        }
+        r
+    }
+
+    async fn open(&self, source: Source, ticket: u64) -> Result<()> {
+        let api = self.api()?;
+        let mut first = true;
+        let mut snapshot = String::new();
+        let mut page = |tracks: Vec<Track>, snapshot: &str, done| {
+            let tracks = tracks.into_iter().map(Arc::new).collect();
+            let evt = Evt::Tracks { source: source.clone(), first, done, snapshot: snapshot.to_owned(), tracks };
+            first = false;
+            self.deliver(ticket, evt);
+        };
+        match &source {
+            Source::Liked => api.liked(|t| page(t, "", false)).await?,
+            Source::Playlist(id) => {
+                snapshot = api.snapshot(id).await?;
+                api.playlist_items(id, |t| page(t, &snapshot, false)).await?;
+            }
+            Source::Album(id) => {
+                let (album, tracks) = api.album(id).await?;
+                self.deliver(ticket, Evt::AlbumInfo(album));
+                page(tracks, "", false);
+            }
+        }
+        page(Vec::new(), &snapshot, true);
+        Ok(())
+    }
+
+    async fn refresh_playlists(&self) -> Result<()> {
+        (self.emit)(Evt::Playlists(self.api()?.playlists().await?));
+        Ok(())
+    }
+
+    // ---- playlist edits -----------------------------------------------------------------------
+
+    /// Serialises edits and reloads the list afterwards, whether or not the edit worked.
+    async fn edit(&self, id: &str, work: impl Future<Output = Result<()>>) -> Result<()> {
+        let _guard = self.editing.lock().await;
+        self.stop_edit.store(false, Ordering::Relaxed);
+        let r = work.await;
+        (self.emit)(Evt::Edit(None));
+        (self.emit)(Evt::Changed(Source::Playlist(id.to_owned())));
+        r.and(self.refresh_playlists().await)
+    }
+
+    fn progress(&self, what: &str, done: usize, total: usize) {
+        (self.emit)(Evt::Edit(Some((what.to_owned(), done, total))));
+    }
+
+    /// Row numbers are only valid if nobody changed the playlist since it was loaded.
+    async fn check_and_back_up(&self, api: &Api, list: &Shown, reason: &str) -> Result<()> {
+        if api.snapshot(&list.id).await? != list.snapshot {
+            bail!(
+                "„{}“ wurde inzwischen woanders geändert und wird neu geladen. Bitte noch einmal versuchen",
+                list.name
+            );
+        }
+        let uris: Vec<String> = list.tracks.iter().map(|t| t.uri.clone()).collect();
+        self.store.add_backup(&list.id, &list.name, reason, &uris)
+    }
+
+    async fn remove(&self, list: Shown, rows: Vec<usize>) -> Result<()> {
+        let api = self.api()?;
+        let plan = plan::removal(&list.tracks, &rows);
+        if plan.delete.is_empty() {
+            bail!("Diese Einträge lassen sich nicht einzeln entfernen");
+        }
+        self.check_and_back_up(&api, &list, "Songs entfernt").await?;
+        self.progress("Entferne Songs", 0, plan.readd.len() + 1);
+        api.delete_items(&list.id, &plan.delete).await?;
+        for (n, (pos, uris)) in plan.readd.iter().enumerate() {
+            self.progress("Setze verbleibende Exemplare zurück", n + 1, plan.readd.len() + 1);
+            api.add_items(&list.id, uris, Some(*pos))
+                .await
+                .context("Ein Exemplar konnte nicht zurückgesetzt werden. Der alte Stand liegt unter „Sicherungen“")?;
+        }
+        let n = rows.len() - plan.blocked;
+        let mut text = if n == 1 { "1 Song entfernt".to_owned() } else { format!("{n} Songs entfernt") };
+        if plan.blocked > 0 {
+            text += &format!(", {} nicht entfernbar", plan.blocked);
+        }
+        self.notice(Tone::Good, text);
+        Ok(())
+    }
+
+    async fn reorder(&self, list: Shown, target: Vec<usize>) -> Result<()> {
+        let api = self.api()?;
+        let moves = plan::reorder(&target);
+        self.check_and_back_up(&api, &list, "Umsortiert").await?;
+        for (n, m) in moves.iter().enumerate() {
+            if self.stop_edit.load(Ordering::Relaxed) {
+                bail!("Sortieren nach {n} von {} Schritten angehalten", moves.len());
+            }
+            self.progress("Sortiere", n, moves.len());
+            api.move_items(&list.id, m).await?;
+        }
+        Ok(())
+    }
+
+    async fn add(&self, id: String, name: String, tracks: Vec<Arc<Track>>, skip_present: bool) -> Result<()> {
+        let api = self.api()?;
+        let mut uris = addable(&tracks);
+        let wanted = uris.len();
+        if skip_present {
+            let mut present = std::collections::HashSet::new();
+            api.playlist_items(&id, |p| present.extend(p.into_iter().map(|t| t.uri))).await?;
+            uris.retain(|u| present.insert(u.clone()));
+        }
+        api.add_items(&id, &uris, None).await?;
+        let (n, skipped) = (uris.len(), wanted - uris.len());
+        let there = if skipped > 0 { format!(", {skipped} schon vorhanden") } else { String::new() };
+        let songs = if n == 1 { "Song" } else { "Songs" };
+        self.notice(Tone::Good, format!("{n} {songs} zu „{name}“ hinzugefügt{there}"));
+        Ok(())
+    }
+
+    async fn create(&self, name: &str, uris: &[String]) -> Result<()> {
+        let _guard = self.editing.lock().await;
+        let api = self.api()?;
+        let new = api.create_playlist(name).await?;
+        let r = api.add_items(&new.id, uris, None).await;
+        self.refresh_playlists().await?;
+        r
+    }
+
+    // ---- files --------------------------------------------------------------------------------
+
+    fn export(&self, name: &str, csv: &str) -> Result<()> {
+        let dir = directories::UserDirs::new()
+            .and_then(|d| d.download_dir().map(ToOwned::to_owned))
+            .unwrap_or_else(|| self.paths.data.clone());
+        std::fs::create_dir_all(&dir)?;
+        let safe: String =
+            name.chars().map(|c| if c.is_alphanumeric() || " -_".contains(c) { c } else { '_' }).take(80).collect();
+        let day = chrono::Local::now().format("%Y-%m-%d");
+        for n in 1.. {
+            let suffix = if n == 1 { String::new() } else { format!(" {n}") };
+            let path = dir.join(format!("{} {day}{suffix}.csv", safe.trim()));
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut f) => {
+                    use std::io::Write;
+                    // The byte order mark makes Excel recognise UTF-8.
+                    f.write_all(b"\xEF\xBB\xBF")?;
+                    f.write_all(csv.as_bytes())?;
+                    self.notice(Tone::Good, format!("Gespeichert: {}", path.display()));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e).context("Export nicht möglich"),
+            }
+        }
+        Ok(())
+    }
+
+    async fn cover(&self, url: &str) -> Result<ColorImage> {
+        let _slot = self.covers.acquire().await?;
+        let name: String = Sha256::digest(url).iter().take(16).map(|b| format!("{b:02x}")).collect();
+        let file = self.paths.covers().join(name);
+        let raw = match tokio::fs::read(&file).await {
+            Ok(raw) => raw,
+            Err(_) => {
+                let raw = self.http.get(url).send().await?.error_for_status()?.bytes().await?.to_vec();
+                tokio::fs::create_dir_all(self.paths.covers()).await?;
+                tokio::fs::write(&file, &raw).await?;
+                raw
+            }
+        };
+        tokio::task::spawn_blocking(move || {
+            let img = image::load_from_memory(&raw)?.thumbnail(320, 320).into_rgba8();
+            Ok(ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], &img))
+        })
+        .await?
+    }
+}
+
+fn open_browser(url: &str) -> Result<()> {
+    open::that_detached(url).context("Der Browser ließ sich nicht öffnen")
+}
+
+fn can_add(uri: &str) -> bool {
+    uri.starts_with("spotify:track:") || uri.starts_with("spotify:episode:")
+}
+
+fn addable(tracks: &[Arc<Track>]) -> Vec<String> {
+    tracks.iter().map(|t| &t.uri).filter(|u| can_add(u)).cloned().collect()
+}
+
+fn prune_covers(paths: &Paths) {
+    let Ok(dir) = std::fs::read_dir(paths.covers()) else { return };
+    for f in dir.flatten() {
+        let age = f.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        if age.is_some_and(|a| a > Duration::from_secs(60 * 86_400)) {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
+}

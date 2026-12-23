@@ -1,93 +1,94 @@
-# groove
+<img src="assets/icon.svg" width="96" alt="">
 
+# Groove
 
+Ein schlanker Spotify-Player für den Desktop, geschrieben in Rust. Musik, Playlists und eine lokale Hörstatistik, sonst nichts: keine Podcasts, keine Hörbücher, keine Empfehlungen.
 
-## Getting started
+![Groove](docs/groove.png)
 
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
+Groove ist kein Produkt von Spotify und steht in keiner Verbindung zu Spotify.
 
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
+## Starten
 
-## Add your files
+Nötig sind Spotify Premium und [Rust](https://rustup.rs) ab Version 1.92.
 
-* [Create](https://docs.gitlab.com/user/project/repository/web_editor/#create-a-file) or [upload](https://docs.gitlab.com/user/project/repository/web_editor/#upload-a-file) files
-* [Add files using the command line](https://docs.gitlab.com/topics/git/add_files/#add-files-to-a-git-repository) or push an existing Git repository with the following command:
-
-```
-cd existing_repo
-git remote add origin https://gitlab.com/torstenalbrecht/apps/groove.git
-git branch -M main
-git push -uf origin main
+```sh
+cargo run --release --locked
 ```
 
-## Integrate with your tools
+Als macOS-App mit Icon, zum Ablegen im Programme-Ordner:
 
-* [Set up project integrations](https://gitlab.com/torstenalbrecht/apps/groove/-/settings/integrations)
+```sh
+sh macos/bundle.sh
+open target/Groove.app
+```
 
-## Collaborate with your team
+Unter Linux vorher die Entwicklungspakete installieren, auf Debian und Ubuntu: `sudo apt install build-essential pkg-config libasound2-dev libssl-dev`.
 
-* [Invite team members and collaborators](https://docs.gitlab.com/user/project/members/)
-* [Create a new merge request](https://docs.gitlab.com/user/project/merge_requests/creating_merge_requests/)
-* [Automatically close issues from merge requests](https://docs.gitlab.com/user/project/issues/managing_issues/#closing-issues-automatically)
-* [Enable merge request approvals](https://docs.gitlab.com/user/project/merge_requests/approvals/)
-* [Set auto-merge](https://docs.gitlab.com/user/project/merge_requests/auto_merge/)
+`--locked` ist wichtig: librespot-core 0.8.0 lässt sich nur mit `vergen` 9.0.6 übersetzen. Das steht in der `Cargo.lock`. Nach einem `cargo update` hilft `cargo update vergen --precise 9.0.6`.
 
-## Test and Deploy
+Ohne Spotify-Konto ansehen, mit erfundener Musik und ohne Ton:
 
-Use the built-in continuous integration in GitLab.
+```sh
+cargo run --features demo -- --demo
+```
 
-* [Get started with GitLab CI/CD](https://docs.gitlab.com/ci/quick_start/)
-* [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/user/application_security/sast/)
-* [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/topics/autodevops/requirements/)
-* [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/user/clusters/agent/)
-* [Set up protected environments](https://docs.gitlab.com/ci/environments/protected_environments/)
+## Einrichten
 
-***
+1. **Bibliothek:** Im [Spotify-Dashboard](https://developer.spotify.com/dashboard) eine App anlegen, „Web API“ ankreuzen, als Redirect URI `http://127.0.0.1:8989/callback` eintragen. Die Client-ID in Groove einfügen und anmelden.
+2. **Wiedergabe:** Zweite Anmeldung über den Knopf „Wiedergabe anmelden“.
 
-# Editing this README
+Zwei Anmeldungen sind nötig, weil die Web API keinen Ton liefert und librespot eine eigene Kennung verwendet.
 
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
+## Was Groove kann
 
-## Suggestions for a good README
+**Playlists**
+- Songs per Ziehen verschieben oder auf eine andere Playlist legen; beim Hinzufügen werden vorhandene Songs übersprungen
+- nach Titel, Künstler, Album, Datum oder Länge sortieren und die Reihenfolge bei Spotify speichern
+- Duplikate finden, auch Remaster und Deluxe-Ausgaben derselben Aufnahme
+- vor jedem Entfernen, Umsortieren und Löschen eine Sicherung anlegen, die sich als neue Playlist wiederherstellen lässt
+- als CSV speichern
 
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
+**Hörstatistik**
+- Hörzeit pro Tag oder Monat und nach Uhrzeit, meistgehörte Songs und Künstler
+- gezählt wird die tatsächlich hörbare Zeit; als Wiedergabe gilt ein Song ab 30 Sekunden
+- liegt nur in einer SQLite-Datei auf diesem Rechner; abschaltbar, löschbar, als CSV exportierbar
+- erfasst nur, was in Groove läuft
 
-## Name
-Choose a self-explaining name for your project.
+## Grenzen
 
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
+- **Inoffizielle Wiedergabe:** Der Ton kommt über [librespot](https://github.com/librespot-org/librespot). Spotify unterstützt das nicht und könnte es jederzeit unterbinden oder ein Konto deswegen einschränken.
+- **Kostenlose Konten:** librespot beendet das ganze Programm, wenn das Konto kein Premium hat.
+- **Einzelne Duplikate:** Spotify löscht immer alle Vorkommen eines Songs. Groove setzt die übrigen an ihre Stelle zurück; sie tragen danach das heutige Datum.
+- **Sortieren** besteht aus einzelnen Verschiebungen. Bei sehr langen Playlists dauert das Minuten. Dafür bleiben „Hinzugefügt am“ und lokale Dateien erhalten.
+- **Lokale Dateien** werden angezeigt, aber nicht abgespielt.
+- **Von Spotify zusammengestellte Playlists** gibt die Web API nicht heraus.
+- **Medientasten** werden noch nicht unterstützt.
 
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
+## Daten
 
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
+| Inhalt | macOS | Linux |
+|---|---|---|
+| Anmeldungen, Einstellungen | `~/Library/Application Support/Groove` | `~/.config/groove` |
+| Hörverlauf, Sicherungen | `~/Library/Application Support/Groove` | `~/.local/share/groove` |
+| Cover, Musik-Zwischenspeicher | `~/Library/Caches/Groove` | `~/.cache/groove` |
 
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
+Die Anmeldedaten liegen unverschlüsselt in Dateien, deren Ordner nur für das eigene Benutzerkonto lesbar sind. `GROOVE_HOME=/pfad` legt alles in einen Ordner.
 
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
+## Aufbau
 
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
+| Datei | Aufgabe |
+|---|---|
+| `plan.rs`, `queue.rs` | Reine Logik: Playlist-Änderungen planen, Warteschlange |
+| `api.rs`, `auth.rs` | Web API, Anmeldung mit PKCE |
+| `engine.rs` | Wiedergabe über librespot, misst die Hörzeit |
+| `store.rs` | SQLite: Verlauf, Statistik, Sicherungen |
+| `backend.rs` | Verbindet alles; die Oberfläche schickt `Cmd` und erhält `Evt` |
+| `fake.rs` | Nachgebautes Spotify für Tests und Demo, mit den echten Grenzen der API |
+| `ui/` | Oberfläche mit egui |
 
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
+`cargo test` prüft auch das Zusammenspiel mit dem nachgebauten Spotify, darunter abgelaufene Anmeldungen, Drosselung und zwischenzeitlich geänderte Playlists.
 
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
+## Lizenz
 
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
-
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
-
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
-
-## License
-For open source projects, say how it is licensed.
-
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+MIT. Enthalten sind die Schrift [Hanken Grotesk](https://github.com/marcologous/hanken-grotesk) (OFL) und Symbole von [Phosphor](https://phosphoricons.com) (MIT).
