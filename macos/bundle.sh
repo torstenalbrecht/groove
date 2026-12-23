@@ -24,6 +24,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>$version</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.music</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSLocalNetworkUsageDescription</key><string>Damit die Spotify-App beim Einrichten das Gerät „Groove“ findet.</string>
+  <key>NSBonjourServices</key><array><string>_spotify-connect._tcp</string></array>
 </dict>
 </plist>
 PLIST

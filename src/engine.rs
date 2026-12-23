@@ -1,21 +1,19 @@
-//! Playback: owns the queue and the librespot player and records what was heard.
+//! Playback: owns the queue, tells Soloist what to play and records what was heard.
 
 use crate::backend::{Emit, Evt, Tone};
 use crate::config::{Paths, Settings};
 use crate::model::Track;
 use crate::queue::{Queue, Repeat};
+use crate::soloist::{self, Order, Setup, StartError, Step};
 use crate::store::{Play, Store};
-use anyhow::{Result, anyhow, bail};
-use librespot_core::{Session, SessionConfig, SpotifyUri, authentication::Credentials, cache::Cache};
-use librespot_playback::{
-    audio_backend,
-    config::{AudioFormat, Bitrate, PlayerConfig},
-    mixer::{self, Mixer, MixerConfig},
-    player::{Player, PlayerEvent},
-};
+use anyhow::{Context, Result, anyhow, bail};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
+
+const NOT_PAIRED: &str = "Bitte zuerst in der Spotify-App das Gerät „Groove“ auswählen, siehe Einstellungen";
+/// Soloist needs a moment after its start until it is connected to Spotify again.
+const RESTORE_LIMIT: Duration = Duration::from_secs(10);
 
 pub enum Control {
     Play {
@@ -32,11 +30,13 @@ pub enum Control {
     Volume(f32),
     Shuffle(bool),
     Repeat(Repeat),
-    /// Access token from the browser login.
-    Login(String),
+    /// A freshly installed or updated Soloist.
+    Installed(Setup),
+    /// API key for Soloist; not kept by Groove.
+    Key(String),
     Logout,
     Settings(Settings),
-    ReopenAudio,
+    Restart,
     Quit(oneshot::Sender<()>),
 }
 
@@ -116,17 +116,25 @@ pub(crate) enum Sound {
     Playing(u32),
     Paused(u32),
     Position(u32),
-    PreloadNow,
     Ended,
     Unavailable,
+    /// Playback now belongs to somebody else, or was called off before it began.
+    Released {
+        elsewhere: bool,
+    },
+    /// Soloist is reachable; `true` if it is connected to a Spotify account.
+    Ready(bool),
+    Gone {
+        expired: bool,
+        why: String,
+    },
 }
 
 enum Output {
     None,
-    Spotify {
-        session: Session,
-        player: Arc<Player>,
-        mixer: Arc<dyn Mixer>,
+    Soloist {
+        player: soloist::Player,
+        paired: bool,
     },
     #[cfg(any(test, feature = "demo"))]
     Silent(mpsc::UnboundedSender<crate::fake::Tape>),
@@ -135,6 +143,7 @@ enum Output {
 pub struct Engine {
     paths: Paths,
     settings: Settings,
+    setup: Setup,
     store: Arc<Store>,
     emit: Emit,
     queue: Queue,
@@ -146,6 +155,10 @@ pub struct Engine {
     pending: u32,
     failures: u32,
     retry_at: Option<Instant>,
+    started_at: Instant,
+    broke_at: Option<Instant>,
+    /// Start here as soon as Soloist has restored its Spotify session.
+    waiting: Option<u32>,
     /// (generation, message); a replaced player keeps talking for a moment.
     sound_tx: mpsc::UnboundedSender<(u32, Sound)>,
     generation: u32,
@@ -164,6 +177,7 @@ impl Engine {
         let (sound_tx, sound_rx) = mpsc::unbounded_channel();
         let state = Playback { volume: settings.volume, ..Default::default() };
         let engine = Engine {
+            setup: Setup::read(&paths),
             paths,
             settings,
             store,
@@ -176,6 +190,9 @@ impl Engine {
             pending: 0,
             failures: 0,
             retry_at: None,
+            started_at: Instant::now(),
+            broke_at: None,
+            waiting: None,
             sound_tx,
             generation: 0,
         };
@@ -188,13 +205,10 @@ impl Engine {
         mut controls: mpsc::UnboundedReceiver<Control>,
         mut sounds: mpsc::UnboundedReceiver<(u32, Sound)>,
     ) {
-        if self.silent || self.has_login() {
-            if let Err(e) = self.connect().await {
-                self.fail("Wiedergabe nicht verbunden", &e);
-            }
-        } else {
-            (self.emit)(Evt::PlaybackLogin(false));
+        if let Err(e) = self.connect().await {
+            log::warn!("soloist: {e:#}");
         }
+        self.remind();
         self.publish();
         let mut tick = tokio::time::interval(Duration::from_secs(3));
         loop {
@@ -203,6 +217,7 @@ impl Engine {
                     None => break,
                     Some(Control::Quit(done)) => {
                         self.stop();
+                        self.close().await;
                         let _ = done.send(());
                         break;
                     }
@@ -242,95 +257,84 @@ impl Engine {
         (self.emit)(Evt::Playback(Box::new(self.state.clone())));
     }
 
-    // ---- connection -------------------------------------------------------------------------
+    // ---- Soloist ------------------------------------------------------------------------------
 
-    fn cache(&self) -> Result<Cache> {
-        let mb = self.settings.audio_cache_mb;
-        let audio = (mb > 0).then(|| self.paths.audio_cache());
-        Ok(Cache::new(Some(self.paths.credentials_dir()), None, audio, Some(mb << 20))?)
+    fn step(&self, s: Step) {
+        (self.emit)(Evt::Player(s));
     }
 
-    fn has_login(&self) -> bool {
-        self.cache().is_ok_and(|c| c.credentials().is_some())
+    fn ready(&self) -> Step {
+        Step::Ready { days_left: self.setup.days_left() }
     }
 
+    fn remind(&self) {
+        if let Some(d) = self.setup.days_left().filter(|d| (0..=10).contains(d) && self.setup.program.is_some()) {
+            let when = match d {
+                0 => "heute".to_owned(),
+                1 => "morgen".to_owned(),
+                d => format!("in {d} Tagen"),
+            };
+            let text = format!("Soloist läuft {when} ab. In den Einstellungen lässt es sich aktualisieren.");
+            (self.emit)(Evt::Notice(Tone::Bad, text));
+        }
+    }
+
+    /// Starts Soloist if everything it needs is there. The interface learns about every outcome.
     async fn connect(&mut self) -> Result<()> {
+        #[cfg(any(test, feature = "demo"))]
         if self.silent {
-            #[cfg(any(test, feature = "demo"))]
             if matches!(self.out, Output::None) {
                 self.out = Output::Silent(crate::fake::tape(self.sounds()));
             }
-            (self.emit)(Evt::PlaybackLogin(true));
+            self.step(self.ready());
             return Ok(());
         }
-        let Some(credentials) = self.cache()?.credentials() else {
-            (self.emit)(Evt::PlaybackLogin(false));
-            bail!("Bitte zuerst die Wiedergabe in den Einstellungen anmelden");
-        };
-        self.open_session(credentials).await
-    }
-
-    async fn open_session(&mut self, credentials: Credentials) -> Result<()> {
-        let config = SessionConfig { device_id: self.settings.device_id.clone(), ..Default::default() };
-        let session = Session::new(config, Some(self.cache()?));
-        tokio::time::timeout(Duration::from_secs(25), session.connect(credentials, true))
-            .await
-            .map_err(|_| anyhow!("Spotify antwortet nicht"))?
-            .map_err(|e| anyhow!("Spotify lehnt die Verbindung ab: {e}"))?;
-        match &mut self.out {
-            Output::Spotify { session: old, player, .. } if !player.is_invalid() => {
-                old.shutdown();
-                player.set_session(session.clone());
-                *old = session;
-            }
-            _ => self.open_player(session)?,
+        self.close().await;
+        if self.setup.program.is_none() {
+            self.step(Step::Missing);
+            bail!("Bitte zuerst in den Einstellungen Soloist installieren");
         }
-        self.retry_at = None;
-        (self.emit)(Evt::PlaybackLogin(true));
-        Ok(())
+        if !self.setup.key {
+            self.step(Step::NeedsKey);
+            bail!("Für die Wiedergabe fehlt noch der API-Schlüssel, siehe Einstellungen");
+        }
+        self.step(Step::Starting);
+        let say = self.sounds();
+        match soloist::start(&self.setup, &self.paths, &self.settings, self.state.volume, say).await {
+            Ok(player) => {
+                self.pending = 0;
+                self.out = Output::Soloist { paired: player.paired_at_start, player };
+                self.retry_at = None;
+                self.started_at = Instant::now();
+                self.drop_old_versions();
+                Ok(())
+            }
+            Err(StartError::Expired) => {
+                self.step(Step::Expired);
+                bail!("Soloist ist abgelaufen. In den Einstellungen lässt es sich mit einem Klick aktualisieren");
+            }
+            Err(StartError::Other(e)) => {
+                self.step(Step::Failed(format!("{e:#}")));
+                Err(e)
+            }
+        }
     }
 
-    fn open_player(&mut self, session: Session) -> Result<()> {
-        let config = PlayerConfig {
-            bitrate: match self.settings.bitrate {
-                96 => Bitrate::Bitrate96,
-                160 => Bitrate::Bitrate160,
-                _ => Bitrate::Bitrate320,
-            },
-            normalisation: self.settings.normalise,
-            ..Default::default()
-        };
-        let open_mixer = mixer::find(None).ok_or_else(|| anyhow!("Kein Mixer"))?;
-        let mixer = open_mixer(MixerConfig::default())?;
-        mixer.set_volume(to_u16(self.state.volume));
-        let open_sink = audio_backend::find(None).ok_or_else(|| anyhow!("Keine Audioausgabe"))?;
-        let player = Player::new(config, session.clone(), mixer.get_soft_volume(), move || {
-            open_sink(None, AudioFormat::default())
-        });
-        let mut events = player.get_player_event_channel();
-        let say = self.sounds();
-        tokio::spawn(async move {
-            while let Some(e) = events.recv().await {
-                use PlayerEvent as P;
-                let s = match e {
-                    P::PlayRequestIdChanged { .. } => Sound::Accepted,
-                    P::Loading { position_ms, .. } => Sound::Loading(position_ms),
-                    P::Playing { position_ms, .. } => Sound::Playing(position_ms),
-                    P::Paused { position_ms, .. } => Sound::Paused(position_ms),
-                    P::PositionCorrection { position_ms, .. } | P::Seeked { position_ms, .. } => {
-                        Sound::Position(position_ms)
-                    }
-                    P::TimeToPreloadNextTrack { .. } => Sound::PreloadNow,
-                    P::EndOfTrack { .. } => Sound::Ended,
-                    P::Unavailable { .. } => Sound::Unavailable,
-                    _ => continue,
-                };
-                say(s);
+    async fn close(&mut self) {
+        if let Output::Soloist { player, .. } = std::mem::replace(&mut self.out, Output::None) {
+            // Whatever it still says is outdated.
+            self.generation += 1;
+            player.quit().await;
+        }
+    }
+
+    fn drop_old_versions(&self) {
+        let Ok(dir) = std::fs::read_dir(self.paths.soloist_programs()) else { return };
+        for d in dir.flatten().map(|d| d.path()) {
+            if !self.setup.program.as_ref().is_some_and(|p| p.starts_with(&d)) {
+                let _ = std::fs::remove_dir_all(d);
             }
-        });
-        self.pending = 0;
-        self.out = Output::Spotify { session, player, mixer };
-        Ok(())
+        }
     }
 
     /// A new generation: messages from any earlier player are ignored from here on.
@@ -345,34 +349,24 @@ impl Engine {
     fn healthy(&self) -> bool {
         match &self.out {
             Output::None => false,
-            Output::Spotify { session, player, .. } => !session.is_invalid() && !player.is_invalid(),
+            Output::Soloist { player, paired } => *paired && player.alive(),
             #[cfg(any(test, feature = "demo"))]
             Output::Silent(_) => true,
         }
     }
 
-    /// Reconnects in the background after network loss or standby.
+    /// Restarts Soloist once if it broke down.
     async fn watch(&mut self) {
-        if matches!(self.out, Output::None) || self.healthy() || self.retry_at.is_some_and(|t| t > Instant::now()) {
-            return;
-        }
-        if let Output::Spotify { player, .. } = &self.out
-            && player.is_invalid()
-        {
-            // The audio device could not be opened or vanished. Retrying in a loop would not help.
-            self.stop();
-            self.out = Output::None;
-            self.fail(
-                "Audioausgabe",
-                &anyhow!("Kein nutzbares Ausgabegerät. Nach dem Anschließen einfach erneut abspielen."),
-            );
+        if self.waiting.is_some() && self.started_at.elapsed() > RESTORE_LIMIT {
+            self.waiting = None;
+            self.fail("Wiedergabe", &anyhow!(NOT_PAIRED));
             self.publish();
-            return;
         }
-        self.retry_at = Some(Instant::now() + Duration::from_secs(20));
-        match self.connect().await {
-            Ok(()) => log::info!("reconnected"),
-            Err(e) => log::warn!("reconnect: {e:#}"),
+        if self.retry_at.is_some_and(|t| t <= Instant::now()) {
+            self.retry_at = None;
+            if let Err(e) = self.connect().await {
+                log::warn!("restart: {e:#}");
+            }
         }
     }
 
@@ -416,36 +410,59 @@ impl Engine {
             Control::Seek(ms) => self.seek(ms),
             Control::Volume(v) => {
                 self.state.volume = v.clamp(0.0, 1.0);
-                if let Output::Spotify { mixer, .. } = &self.out {
-                    mixer.set_volume(to_u16(self.state.volume));
+                if let Output::Soloist { player, .. } = &self.out {
+                    player.send(Order::Volume(self.state.volume));
                 }
             }
             Control::Shuffle(on) => self.queue.set_shuffle(on),
             Control::Repeat(r) => self.queue.repeat = r,
-            Control::Login(token) => {
-                if let Err(e) = self.open_session(Credentials::with_access_token(token)).await {
-                    (self.emit)(Evt::LoginFailed(format!("Wiedergabe: {e:#}")));
+            Control::Installed(new) => {
+                let (at, playing) = (self.state.position(), self.state.playing);
+                self.stop();
+                self.setup = Setup { key: self.setup.key, ..new };
+                self.setup.write(&self.paths)?;
+                (self.emit)(Evt::Notice(Tone::Good, "Soloist ist auf dem neuesten Stand".into()));
+                if !self.setup.key {
+                    self.step(Step::NeedsKey);
+                    return Ok(());
+                }
+                self.connect().await?;
+                if playing {
+                    self.load(self.queue.current().cloned(), at).await?;
+                }
+            }
+            Control::Key(key) => {
+                let program = self.setup.program.clone().context("Soloist ist nicht installiert")?;
+                self.stop();
+                self.close().await;
+                let data = self.paths.soloist_data();
+                std::fs::create_dir_all(&data)?;
+                if let Err(e) = soloist::save_key(&program, &data, key.trim()).await {
+                    self.step(Step::NeedsKey);
                     return Err(e);
                 }
-                (self.emit)(Evt::Notice(Tone::Good, "Wiedergabe ist bereit".into()));
+                self.setup.key = true;
+                self.setup.write(&self.paths)?;
+                self.connect().await?;
             }
             Control::Logout => {
                 self.stop();
-                if let Output::Spotify { session, .. } = &self.out {
-                    session.shutdown();
-                }
-                self.out = Output::None;
-                let _ = std::fs::remove_dir_all(self.paths.credentials_dir());
-                (self.emit)(Evt::PlaybackLogin(false));
+                self.close().await;
+                // Removes the key and the session. The program itself can stay.
+                let _ = std::fs::remove_dir_all(self.paths.soloist_data());
+                self.setup.key = false;
+                self.setup.write(&self.paths)?;
+                self.step(if self.setup.program.is_some() { Step::NeedsKey } else { Step::Missing });
             }
             Control::Settings(s) => {
-                let audio = (s.bitrate, s.normalise) != (self.settings.bitrate, self.settings.normalise);
+                let sound = |s: &Settings| (s.normalise, s.audio_cache_mb);
+                let restart = sound(&s) != sound(&self.settings) && matches!(self.out, Output::Soloist { .. });
                 self.settings = s;
-                if audio {
-                    self.reopen().await?;
+                if restart {
+                    self.restart().await?;
                 }
             }
-            Control::ReopenAudio => self.reopen().await?,
+            Control::Restart => self.restart().await?,
             Control::Quit(_) => unreachable!("handled by run"),
         }
         Ok(())
@@ -465,8 +482,7 @@ impl Engine {
         }
         match &self.out {
             Output::None => {}
-            Output::Spotify { player, .. } if was_playing => player.pause(),
-            Output::Spotify { player, .. } => player.play(),
+            Output::Soloist { player, .. } => player.send(Order::Play(!was_playing)),
             #[cfg(any(test, feature = "demo"))]
             Output::Silent(tape) => drop(tape.send(crate::fake::Tape::Play(!was_playing))),
         }
@@ -476,7 +492,7 @@ impl Engine {
     fn seek(&mut self, ms: u32) {
         match &self.out {
             Output::None => return,
-            Output::Spotify { player, .. } => player.seek(ms),
+            Output::Soloist { player, .. } => player.send(Order::Seek(ms)),
             #[cfg(any(test, feature = "demo"))]
             Output::Silent(tape) => drop(tape.send(crate::fake::Tape::Seek(ms))),
         }
@@ -488,24 +504,22 @@ impl Engine {
         self.state.at = Instant::now();
     }
 
-    async fn reopen(&mut self) -> Result<()> {
-        let Output::Spotify { session, player, .. } = &self.out else { return Ok(()) };
-        let (session, at, playing) = (session.clone(), self.state.position(), self.state.playing);
-        player.stop();
-        self.open_player(session)?;
+    async fn restart(&mut self) -> Result<()> {
+        let (at, playing) = (self.state.position(), self.state.playing);
+        self.stop();
+        self.connect().await?;
         if playing {
             self.load(self.queue.current().cloned(), at).await?;
-        } else {
-            self.finish_listen();
         }
         Ok(())
     }
 
     fn stop(&mut self) {
         self.finish_listen();
-        if let Output::Spotify { player, .. } = &self.out {
-            player.stop();
+        if let Output::Soloist { player, .. } = &self.out {
+            player.send(Order::Stop);
         }
+        self.waiting = None;
         self.state.playing = false;
         self.state.loading = false;
     }
@@ -530,13 +544,24 @@ impl Engine {
         self.state.playing = false;
         self.state.loading = true;
         self.publish();
-        if !self.healthy() {
+        self.waiting = None;
+        let running = matches!(&self.out, Output::Soloist { player, .. } if player.alive());
+        if !self.healthy() && !running {
             self.connect().await?;
+        }
+        if !self.healthy() {
+            if self.started_at.elapsed() > RESTORE_LIMIT {
+                bail!(NOT_PAIRED);
+            }
+            self.waiting = Some(at);
+            return Ok(());
         }
         self.pending += 1;
         match &self.out {
             Output::None => {}
-            Output::Spotify { player, .. } => player.load(SpotifyUri::from_uri(&t.uri)?, true, at),
+            Output::Soloist { player, .. } => {
+                player.send(Order::Load { uri: t.uri.clone(), at, duration: t.duration_ms });
+            }
             #[cfg(any(test, feature = "demo"))]
             Output::Silent(tape) => drop(tape.send(crate::fake::Tape::Load(t.duration_ms, at))),
         }
@@ -551,11 +576,36 @@ impl Engine {
             self.pending = self.pending.saturating_sub(1);
             return Ok(());
         }
-        if self.pending > 0 {
-            return Ok(());
-        }
         match s {
             Sound::Accepted => {}
+            Sound::Ready(now) => {
+                if let Output::Soloist { paired, .. } = &mut self.out {
+                    *paired = now;
+                }
+                self.step(if now { self.ready() } else { Step::Pairing });
+                if now && let Some(at) = self.waiting.take() {
+                    self.load(self.queue.current().cloned(), at).await?;
+                }
+            }
+            Sound::Gone { expired, why } => {
+                let at = self.state.position();
+                self.stop();
+                self.set_position(at);
+                self.out = Output::None;
+                self.pending = 0;
+                if expired {
+                    self.step(Step::Expired);
+                } else {
+                    self.step(Step::Failed(why));
+                    // Try again, but not in a loop.
+                    if self.broke_at.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+                        self.retry_at = Some(Instant::now() + Duration::from_secs(1));
+                    }
+                    self.broke_at = Some(Instant::now());
+                }
+                bail!("Soloist hat sich unerwartet beendet");
+            }
+            _ if self.pending > 0 => {}
             Sound::Loading(ms) => {
                 self.listen.pause(Instant::now());
                 self.state.loading = true;
@@ -575,9 +625,15 @@ impl Engine {
                 self.set_position(ms);
             }
             Sound::Position(ms) => self.set_position(ms),
-            Sound::PreloadNow => {
-                if let (Some(t), Output::Spotify { player, .. }) = (self.queue.peek(true), &self.out) {
-                    player.preload(SpotifyUri::from_uri(&t.uri)?);
+            Sound::Released { elsewhere } => {
+                let at = self.state.position();
+                self.finish_listen();
+                self.state.playing = false;
+                self.state.loading = false;
+                self.set_position(at);
+                if elsewhere {
+                    let text = "Spotify spielt jetzt auf Wunsch einer anderen App etwas anderes";
+                    (self.emit)(Evt::Notice(Tone::Good, text.into()));
                 }
             }
             Sound::Ended => {
@@ -598,10 +654,6 @@ impl Engine {
         }
         Ok(())
     }
-}
-
-fn to_u16(v: f32) -> u16 {
-    (v.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16
 }
 
 #[cfg(test)]

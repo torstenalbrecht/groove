@@ -7,6 +7,7 @@ use crate::config::{self, Paths, Settings};
 use crate::engine::{Control, Engine, Playback};
 use crate::model::*;
 use crate::plan;
+use crate::soloist::{self, InstallError, Step};
 use crate::store::{Backup, Span, Stats, Store, csv_line};
 use anyhow::{Context, Result, anyhow, bail};
 use eframe::egui::ColorImage;
@@ -43,26 +44,55 @@ pub struct Shown {
 
 pub enum Cmd {
     LoginWeb(String),
-    LoginPlayback,
+    /// Downloads the current Soloist; `trust` accepts one without Spotify's signature.
+    InstallSoloist {
+        trust: bool,
+    },
     Logout,
     Library,
     Open(Source),
     Artist(String),
     Search(String),
     Control(Control),
-    Remove { list: Shown, rows: Vec<usize> },
-    Reorder { list: Shown, target: Vec<usize> },
-    Add { id: String, name: String, tracks: Vec<Arc<Track>>, skip_present: bool },
-    Create { name: String, tracks: Vec<Arc<Track>> },
-    Rename { id: String, name: String },
-    DeletePlaylist { id: String, name: String },
+    Remove {
+        list: Shown,
+        rows: Vec<usize>,
+    },
+    Reorder {
+        list: Shown,
+        target: Vec<usize>,
+    },
+    Add {
+        id: String,
+        name: String,
+        tracks: Vec<Arc<Track>>,
+        skip_present: bool,
+    },
+    Create {
+        name: String,
+        tracks: Vec<Arc<Track>>,
+    },
+    Rename {
+        id: String,
+        name: String,
+    },
+    DeletePlaylist {
+        id: String,
+        name: String,
+    },
     StopEdit,
-    Save { uris: Vec<String>, saved: bool },
+    Save {
+        uris: Vec<String>,
+        saved: bool,
+    },
     CheckSaved(String),
     Stats(Span),
     ClearStats,
     ExportStats,
-    ExportList { name: String, tracks: Vec<Arc<Track>> },
+    ExportList {
+        name: String,
+        tracks: Vec<Arc<Track>>,
+    },
     Backups,
     Restore(i64),
     Cover(String),
@@ -72,7 +102,10 @@ pub enum Cmd {
 pub enum Evt {
     /// `Some` when the library is reachable.
     WebLogin(Option<Named>),
-    PlaybackLogin(bool),
+    Player(Step),
+    Installing(bool),
+    /// The downloaded Soloist is not signed by Spotify; the reason is for the user.
+    Unsigned(String),
     LoginRunning(bool),
     /// Stays visible next to the login until the next attempt.
     LoginFailed(String),
@@ -110,6 +143,8 @@ pub enum Evt {
 pub struct Endpoints {
     pub api: String,
     pub accounts: String,
+    /// Download address of Soloist for this computer.
+    pub soloist: Option<String>,
     pub silent: bool,
     /// Shows a login page to the user.
     pub browser: fn(&str) -> Result<()>,
@@ -120,6 +155,7 @@ impl Default for Endpoints {
         Endpoints {
             api: "https://api.spotify.com/v1".into(),
             accounts: "https://accounts.spotify.com".into(),
+            soloist: soloist::download_url().map(str::to_owned),
             silent: false,
             browser: open_browser,
         }
@@ -185,7 +221,7 @@ impl Backend {
     pub async fn quit(&self) {
         let (tx, rx) = oneshot::channel();
         if self.engine.send(Control::Quit(tx)).is_ok() {
-            let _ = tokio::time::timeout(Duration::from_secs(2), rx).await;
+            let _ = tokio::time::timeout(Duration::from_secs(7), rx).await;
         }
     }
 }
@@ -206,7 +242,7 @@ impl Shared {
             match cmd {
                 Cmd::Control(c) => drop(self.engine.send(c)),
                 Cmd::StopEdit => self.stop_edit.store(true, Ordering::Relaxed),
-                Cmd::LoginWeb(_) | Cmd::LoginPlayback => {
+                Cmd::LoginWeb(id) => {
                     // A second click starts over and frees the port of the first attempt.
                     if let Some(old) = login.take() {
                         old.abort();
@@ -215,10 +251,7 @@ impl Shared {
                     let s = self.clone();
                     login = Some(tokio::spawn(async move {
                         (s.emit)(Evt::LoginRunning(true));
-                        let r = match cmd {
-                            Cmd::LoginWeb(id) => s.clone().login_web(id).await,
-                            _ => s.login_playback().await,
-                        };
+                        let r = s.clone().login_web(id).await;
                         (s.emit)(Evt::LoginRunning(false));
                         if let Err(e) = &r {
                             log::error!("login: {e:#}");
@@ -294,16 +327,20 @@ impl Shared {
         self.library().await
     }
 
-    async fn login_playback(&self) -> Result<()> {
-        let oauth = OAuth {
-            http: self.http.clone(),
-            accounts: self.ends.accounts.clone(),
-            client_id: librespot_core::SessionConfig::default().client_id,
-            redirect: auth::PLAYBACK_REDIRECT,
-            scopes: auth::PLAYBACK_SCOPES,
+    // ---- Soloist ------------------------------------------------------------------------------
+
+    async fn install_soloist(&self, trust: bool) -> Result<()> {
+        let Some(url) = self.ends.soloist.as_deref() else {
+            bail!("Für diesen Rechner bietet Spotify kein Soloist an, das Groove einrichten kann");
         };
-        let token = oauth.login(self.ends.browser).await?;
-        let _ = self.engine.send(Control::Login(token.access));
+        (self.emit)(Evt::Installing(true));
+        let r = soloist::install(&self.http, url, &self.paths.soloist_programs(), trust).await;
+        (self.emit)(Evt::Installing(false));
+        match r {
+            Ok(setup) => drop(self.engine.send(Control::Installed(setup))),
+            Err(InstallError::Unsigned(why)) => (self.emit)(Evt::Unsigned(why)),
+            Err(InstallError::Other(e)) => return Err(e),
+        }
         Ok(())
     }
 
@@ -323,6 +360,7 @@ impl Shared {
     async fn handle(self: Arc<Self>, cmd: Cmd) -> Result<()> {
         match cmd {
             Cmd::Library => self.library().await,
+            Cmd::InstallSoloist { trust } => self.install_soloist(trust).await,
             Cmd::Open(source) => {
                 let ticket = self.page.fetch_add(1, Ordering::Relaxed) + 1;
                 self.page_result(ticket, self.open(source, ticket).await)
@@ -447,7 +485,7 @@ impl Shared {
                 (self.emit)(Evt::WebLogin(None));
                 Ok(())
             }
-            Cmd::Control(_) | Cmd::StopEdit | Cmd::LoginWeb(_) | Cmd::LoginPlayback => {
+            Cmd::Control(_) | Cmd::StopEdit | Cmd::LoginWeb(_) => {
                 unreachable!("handled by run")
             }
         }
@@ -655,6 +693,9 @@ fn addable(tracks: &[Arc<Track>]) -> Vec<String> {
 }
 
 fn prune_covers(paths: &Paths) {
+    // Left over from versions before 0.2, which played through librespot.
+    let _ = std::fs::remove_dir_all(paths.config.join("playback"));
+    let _ = std::fs::remove_dir_all(paths.cache.join("audio"));
     let Ok(dir) = std::fs::read_dir(paths.covers()) else { return };
     for f in dir.flatten() {
         let age = f.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());

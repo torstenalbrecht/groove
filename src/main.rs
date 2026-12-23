@@ -8,9 +8,12 @@ mod config;
 mod engine;
 #[cfg(any(test, feature = "demo"))]
 mod fake;
+#[cfg(test)]
+mod fake_soloist;
 mod model;
 mod plan;
 mod queue;
+mod soloist;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -42,11 +45,7 @@ fn start(ctx: &egui::Context) -> Result<ui::App> {
     let _inside = runtime.enter();
     let demo = std::env::args().any(|a| a == "--demo");
     let (paths, ends) = if demo { runtime.block_on(demo_setup())? } else { (Paths::find()?, Endpoints::default()) };
-    let mut settings: Settings = config::read_json(&paths.settings()).unwrap_or_default();
-    if settings.device_id.is_empty() {
-        settings.device_id = librespot_core::SessionConfig::default().device_id;
-        config::write_json(&paths.settings(), &settings)?;
-    }
+    let settings: Settings = config::read_json(&paths.settings()).unwrap_or_default();
     let (tx, rx) = mpsc::channel();
     let repaint = ctx.clone();
     let emit: Emit = Arc::new(move |e| {
@@ -77,7 +76,10 @@ async fn demo_setup() -> Result<(Paths, Endpoints)> {
         config::write_json(&paths.token(), &token)?;
     }
     config::write_json(&paths.settings(), &Settings { client_id: "0".repeat(32), ..Default::default() })?;
-    Ok((paths, Endpoints { api: format!("{base}/v1"), accounts: base, silent: true, browser: fake::browser }))
+    Ok((
+        paths,
+        Endpoints { api: format!("{base}/v1"), accounts: base, soloist: None, silent: true, browser: fake::browser },
+    ))
 }
 
 #[cfg(not(feature = "demo"))]

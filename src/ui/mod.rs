@@ -9,6 +9,7 @@ use crate::backend::{Backend, Cmd, Evt, Shown, Source, Tone};
 use crate::config::{Look, Settings};
 use crate::engine::{Control, Playback};
 use crate::model::*;
+use crate::soloist::Step;
 use crate::store::{Backup, Span, Stats};
 use eframe::egui::{self, Align, Frame, Key, Layout, Margin, Modifiers, Panel, Rect, Sense, Stroke, Ui, pos2, vec2};
 use list::{Ask, Dragged, SongList, Target};
@@ -35,6 +36,7 @@ enum Dialog {
     Delete { id: String, name: String, own: bool },
     Sort { steps: usize, target: Vec<usize> },
     ClearHistory,
+    TrustSoloist { why: String },
 }
 
 pub struct App {
@@ -46,7 +48,9 @@ pub struct App {
     me: Option<Named>,
     /// `None` until the backend has reported.
     web_ready: Option<bool>,
-    playback_ready: Option<bool>,
+    player: Option<Step>,
+    installing: bool,
+    api_key: String,
     login_running: bool,
     login_problem: Option<String>,
     client_id: String,
@@ -115,7 +119,9 @@ impl App {
             settings,
             me: None,
             web_ready: None,
-            playback_ready: None,
+            player: None,
+            installing: false,
+            api_key: String::new(),
             login_running: false,
             login_problem: None,
             playlists: Vec::new(),
@@ -273,7 +279,9 @@ impl App {
                     self.loading = false;
                 }
             }
-            Evt::PlaybackLogin(ok) => self.playback_ready = Some(ok),
+            Evt::Player(step) => self.player = Some(step),
+            Evt::Installing(on) => self.installing = on,
+            Evt::Unsigned(why) => self.dialog = Some(Dialog::TrustSoloist { why }),
             Evt::LoginRunning(on) => {
                 self.login_running = on;
                 if on {
@@ -674,6 +682,7 @@ impl App {
                 Dialog::Delete { .. } => "Playlist nicht mehr folgen?",
                 Dialog::Sort { .. } => "Reihenfolge bei Spotify speichern?",
                 Dialog::ClearHistory => "Hörverlauf löschen?",
+                Dialog::TrustSoloist { .. } => "Soloist trotzdem installieren?",
             };
             ui.label(egui::RichText::new(title).font(theme::strong(18.0)));
             ui.add_space(4.0);
@@ -705,6 +714,11 @@ impl App {
                         ui.label("Das dauert ein paar Minuten, und Spotify kann zwischendurch drosseln. Du kannst jederzeit anhalten.");
                     }
                     "Speichern"
+                }
+                Dialog::TrustSoloist { why } => {
+                    ui.label("Das Paket kommt von Spotifys Server, aber macOS erkennt darin keine Unterschrift von Spotify. Das kann harmlos sein, lässt sich hier aber nicht klären.");
+                    ui.add(egui::Label::new(egui::RichText::new(why.as_str()).small()).wrap());
+                    "Trotzdem installieren"
                 }
                 Dialog::ClearHistory => {
                     ui.label("Alle hier aufgezeichneten Hörzeiten werden endgültig gelöscht.");
@@ -745,6 +759,7 @@ impl App {
             }
             Dialog::Sort { target, .. } => self.apply_order(target.clone()),
             Dialog::ClearHistory => self.backend.send(Cmd::ClearStats),
+            Dialog::TrustSoloist { .. } => self.backend.send(Cmd::InstallSoloist { trust: true }),
         }
     }
 }

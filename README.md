@@ -23,9 +23,7 @@ sh macos/bundle.sh
 open target/Groove.app
 ```
 
-Unter Linux vorher die Entwicklungspakete installieren, auf Debian und Ubuntu: `sudo apt install build-essential pkg-config libasound2-dev libssl-dev`.
-
-`--locked` ist wichtig: librespot-core 0.8.0 lässt sich nur mit `vergen` 9.0.6 übersetzen. Das steht in der `Cargo.lock`. Nach einem `cargo update` hilft `cargo update vergen --precise 9.0.6`.
+Unter Linux vorher die Entwicklungspakete installieren, auf Debian und Ubuntu: `sudo apt install build-essential pkg-config libssl-dev`.
 
 Ohne Spotify-Konto ansehen, mit erfundener Musik und ohne Ton:
 
@@ -36,9 +34,12 @@ cargo run --features demo -- --demo
 ## Einrichten
 
 1. **Bibliothek:** Im [Spotify-Dashboard](https://developer.spotify.com/dashboard) eine App anlegen, „Web API“ ankreuzen, als Redirect URI `http://127.0.0.1:8989/callback` eintragen. Die Client-ID in Groove einfügen und anmelden.
-2. **Wiedergabe:** Zweite Anmeldung über den Knopf „Wiedergabe anmelden“.
+2. **Wiedergabe:** Den Ton liefert [Spotify Soloist](https://developer.spotify.com/personal/documentation/soloist), Spotifys eigener Player ohne Fenster.
+   - „Soloist installieren“ lädt ihn direkt von Spotify.
+   - Auf der Seite [Soloist API Key](https://developer.spotify.com/dashboard/soloist) einen Schlüssel erzeugen und einfügen.
+   - Einmal in der Spotify-App das Gerät „Groove“ auswählen. Danach wird die App nicht mehr gebraucht.
 
-Zwei Anmeldungen sind nötig, weil die Web API keinen Ton liefert und librespot eine eigene Kennung verwendet.
+Soloist gibt es für Macs mit Apple-Chip ab macOS 13 und für Linux. Unter Windows und auf Intel-Macs kann Groove es nicht einrichten.
 
 ## Was Groove kann
 
@@ -57,8 +58,9 @@ Zwei Anmeldungen sind nötig, weil die Web API keinen Ton liefert und librespot 
 
 ## Grenzen
 
-- **Inoffizielle Wiedergabe:** Der Ton kommt über [librespot](https://github.com/librespot-org/librespot). Spotify unterstützt das nicht und könnte es jederzeit unterbinden oder ein Konto deswegen einschränken.
-- **Kostenlose Konten:** librespot beendet das ganze Programm, wenn das Konto kein Premium hat.
+- **Soloist läuft ab:** Spotify begrenzt jede Version auf 90 Tage. Groove erinnert zehn Tage vorher, aktualisiert wird mit einem Klick. Im Hintergrund lädt Groove nichts.
+- **Übergänge:** Zwischen zwei Songs kann eine kurze Pause entstehen, weil Groove jeden Song einzeln startet.
+- **Andere Programme auf demselben Rechner** könnten Soloist steuern, solange es läuft: Seine lokale Schnittstelle kennt kein Passwort.
 - **Einzelne Duplikate:** Spotify löscht immer alle Vorkommen eines Songs. Groove setzt die übrigen an ihre Stelle zurück; sie tragen danach das heutige Datum.
 - **Sortieren** besteht aus einzelnen Verschiebungen. Bei sehr langen Playlists dauert das Minuten. Dafür bleiben „Hinzugefügt am“ und lokale Dateien erhalten.
 - **Lokale Dateien** werden angezeigt, aber nicht abgespielt.
@@ -69,8 +71,8 @@ Zwei Anmeldungen sind nötig, weil die Web API keinen Ton liefert und librespot 
 
 | Inhalt | macOS | Linux |
 |---|---|---|
-| Anmeldungen, Einstellungen | `~/Library/Application Support/Groove` | `~/.config/groove` |
-| Hörverlauf, Sicherungen | `~/Library/Application Support/Groove` | `~/.local/share/groove` |
+| Anmeldung, Einstellungen | `~/Library/Application Support/Groove` | `~/.config/groove` |
+| Hörverlauf, Sicherungen, Soloist | `~/Library/Application Support/Groove` | `~/.local/share/groove` |
 | Cover, Musik-Zwischenspeicher | `~/Library/Caches/Groove` | `~/.cache/groove` |
 
 Die Anmeldedaten liegen unverschlüsselt in Dateien, deren Ordner nur für das eigene Benutzerkonto lesbar sind. `GROOVE_HOME=/pfad` legt alles in einen Ordner.
@@ -81,10 +83,11 @@ Die Anmeldedaten liegen unverschlüsselt in Dateien, deren Ordner nur für das e
 |---|---|
 | `plan.rs`, `queue.rs` | Reine Logik: Playlist-Änderungen planen, Warteschlange |
 | `api.rs`, `auth.rs` | Web API, Anmeldung mit PKCE |
-| `engine.rs` | Wiedergabe über librespot, misst die Hörzeit |
+| `engine.rs` | Wiedergabe und Warteschlange, misst die Hörzeit |
+| `soloist.rs` | Soloist installieren, starten und steuern |
 | `store.rs` | SQLite: Verlauf, Statistik, Sicherungen |
 | `backend.rs` | Verbindet alles; die Oberfläche schickt `Cmd` und erhält `Evt` |
-| `fake.rs` | Nachgebautes Spotify für Tests und Demo, mit den echten Grenzen der API |
+| `fake.rs`, `fake_soloist.rs` | Nachgebautes Spotify für Tests und Demo, mit den echten Grenzen der API |
 | `ui/` | Oberfläche mit egui |
 
 `cargo test` prüft auch das Zusammenspiel mit dem nachgebauten Spotify, darunter abgelaufene Anmeldungen, Drosselung und zwischenzeitlich geänderte Playlists.

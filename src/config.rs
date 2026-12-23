@@ -46,11 +46,16 @@ impl Paths {
     pub fn token(&self) -> PathBuf {
         self.config.join("webapi-token.json")
     }
-    pub fn credentials_dir(&self) -> PathBuf {
-        self.config.join("playback")
+    pub fn player(&self) -> PathBuf {
+        self.config.join("player.json")
     }
-    pub fn audio_cache(&self) -> PathBuf {
-        self.cache.join("audio")
+    /// Installed versions of Soloist, one folder each.
+    pub fn soloist_programs(&self) -> PathBuf {
+        self.data.join("soloist-app")
+    }
+    /// Soloist's own data: device identity, API key and Spotify session.
+    pub fn soloist_data(&self) -> PathBuf {
+        self.data.join("soloist-data")
     }
     pub fn covers(&self) -> PathBuf {
         self.cache.join("covers")
@@ -71,28 +76,22 @@ pub enum Look {
 #[serde(default)]
 pub struct Settings {
     pub client_id: String,
-    /// 96, 160 or 320 kbit/s.
-    pub bitrate: u16,
     pub normalise: bool,
     pub audio_cache_mb: u64,
     pub volume: f32,
     pub record_history: bool,
     pub look: Look,
-    /// Stable per installation so Spotify does not see a new device on every start.
-    pub device_id: String,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Settings {
             client_id: String::new(),
-            bitrate: 320,
             normalise: true,
             audio_cache_mb: 512,
             volume: 0.7,
             record_history: true,
             look: Look::System,
-            device_id: String::new(),
         }
     }
 }

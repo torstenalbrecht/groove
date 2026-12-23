@@ -20,8 +20,6 @@ pub const WEB_API_SCOPES: &[&str] = &[
     "user-follow-read",
     "user-follow-modify",
 ];
-pub const PLAYBACK_REDIRECT: &str = "http://127.0.0.1:5588/login";
-pub const PLAYBACK_SCOPES: &[&str] = &["streaming"];
 
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 

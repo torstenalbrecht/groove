@@ -27,7 +27,8 @@ async fn rig(token_age: i64) -> Rig {
     write_json(&paths.token(), &Token { access: "demo".into(), refresh: "r".into(), expires_at }).unwrap();
     let settings = Settings { client_id: "0".repeat(32), ..Default::default() };
     let (tx, rx) = mpsc::unbounded_channel();
-    let ends = Endpoints { api: format!("{base}/v1"), accounts: base, silent: true, browser: fake::browser };
+    let ends =
+        Endpoints { api: format!("{base}/v1"), accounts: base, soloist: None, silent: true, browser: fake::browser };
     let emit: Emit = Arc::new(move |e| drop(tx.send(e)));
     let backend = Backend::start(paths, settings, ends, emit).unwrap();
     Rig { backend, rx, world, _dir: dir }
@@ -243,4 +244,185 @@ async fn logs_in_through_the_browser() {
     r.backend.send(Cmd::LoginWeb("0123456789abcdef0123456789abcdef".into()));
     let why = r.until(|e| if let Evt::LoginFailed(w) = e { Some(w) } else { None }).await;
     assert!(why.contains("User Management") && why.contains("may not be registered"), "{why}");
+}
+
+// ---- with a process and a WebSocket in place of the clock ----------------------------------------
+
+mod player {
+    use super::*;
+    use crate::fake_soloist::{self, archive};
+    use crate::soloist::Step;
+
+    async fn bare(built: &str, exit: Option<i32>) -> (Rig, fake_soloist::Shared) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        paths.create().unwrap();
+        let (base, world) = fake::serve(World::demo()).await;
+        let (url, _, deck) = fake_soloist::serve(|port| archive(port, built, exit)).await;
+        for (n, ms) in [("a", 1500), ("b", 60_000), ("c", 60_000)] {
+            deck.lock().unwrap().songs.insert(format!("spotify:track:{n}"), ms);
+        }
+        let ends = Endpoints {
+            api: format!("{base}/v1"),
+            accounts: base,
+            soloist: Some(url),
+            silent: false,
+            browser: fake::browser,
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        let emit: Emit = Arc::new(move |e| drop(tx.send(e)));
+        let backend = Backend::start(paths, Settings::default(), ends, emit).unwrap();
+        (Rig { backend, rx, world, _dir: dir }, deck)
+    }
+
+    fn days_ago(n: i64) -> String {
+        (chrono::Local::now().date_naive() - chrono::Duration::days(n)).to_string()
+    }
+
+    impl Rig {
+        async fn step(&mut self, f: impl Fn(&Step) -> bool) -> Step {
+            self.until(|e| if let Evt::Player(s) = e { f(&s).then_some(s) } else { None }).await
+        }
+        fn control(&self, c: Control) {
+            self.backend.send(Cmd::Control(c));
+        }
+        async fn plays(&mut self, name: &str) -> Playback {
+            self.playback(|p| p.playing && p.track.as_ref().is_some_and(|t| t.name == name)).await
+        }
+    }
+
+    async fn ready() -> (Rig, fake_soloist::Shared) {
+        let (mut r, deck) = bare(&days_ago(5), None).await;
+        deck.lock().unwrap().logged_in = true;
+        r.step(|s| *s == Step::Missing).await;
+        r.backend.send(Cmd::InstallSoloist { trust: false });
+        r.step(|s| *s == Step::NeedsKey).await;
+        r.control(Control::Key(" secret-key \n".into()));
+        assert_eq!(r.step(|s| matches!(s, Step::Ready { .. })).await, Step::Ready { days_left: Some(85) });
+        (r, deck)
+    }
+
+    fn song(n: &str, ms: u32) -> Arc<Track> {
+        Arc::new(Track { uri: format!("spotify:track:{n}"), name: n.into(), duration_ms: ms, ..Default::default() })
+    }
+
+    fn abc() -> Vec<Arc<Track>> {
+        vec![song("a", 1500), song("b", 60_000), song("c", 60_000)]
+    }
+
+    #[tokio::test]
+    async fn setup_leads_from_nothing_to_a_paired_player() {
+        let (mut r, deck) = bare(&days_ago(85), None).await;
+        r.step(|s| *s == Step::Missing).await;
+        r.backend.send(Cmd::InstallSoloist { trust: false });
+        r.step(|s| *s == Step::NeedsKey).await;
+        r.control(Control::Key("secret-key".into()));
+        r.step(|s| *s == Step::Pairing).await;
+        // The key reached Soloist, but none of Groove's own files.
+        let data = r._dir.path().join("data/soloist-data/api_key");
+        assert_eq!(std::fs::read_to_string(data).unwrap().trim(), "secret-key");
+        let own = std::fs::read_to_string(r._dir.path().join("config/player.json")).unwrap();
+        assert!(!own.contains("secret"), "{own}");
+
+        deck.lock().unwrap().logged_in = true;
+        assert_eq!(r.step(|s| matches!(s, Step::Ready { .. })).await, Step::Ready { days_left: Some(5) });
+        r.backend.quit().await;
+        assert!(!r._dir.path().join("data/soloist-data/ws.port").exists(), "Soloist still runs");
+    }
+
+    #[tokio::test]
+    async fn songs_follow_each_other_without_recommendations() {
+        let (mut r, deck) = ready().await;
+        r.control(Control::Play { tracks: abc(), start: Some(0) });
+        r.plays("a").await;
+        r.plays("b").await;
+        // The same song twice in a row, and starting in the middle.
+        r.control(Control::Play { tracks: vec![song("a", 1500), song("a", 1500)], start: Some(0) });
+        r.plays("a").await;
+        r.playback(|p| p.upcoming.is_empty() && p.playing).await;
+        r.playback(|p| !p.playing && !p.loading).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let heard = deck.lock().unwrap().heard.concat().replace("spotify:track:", "");
+        assert_eq!(heard, "abaa");
+    }
+
+    #[tokio::test]
+    async fn pause_seek_and_history() {
+        let (mut r, deck) = ready().await;
+        r.control(Control::Play { tracks: abc(), start: Some(1) });
+        r.plays("b").await;
+        r.control(Control::Seek(40_000));
+        r.playback(|p| p.playing && p.position() >= 40_000).await;
+        r.control(Control::Toggle);
+        let p = r.playback(|p| !p.playing && !p.loading).await;
+        assert!((40_000..42_000).contains(&p.position()));
+        r.control(Control::Toggle);
+        r.plays("b").await;
+        r.control(Control::Volume(0.33));
+        r.control(Control::Next);
+        r.plays("c").await;
+        assert!(deck.lock().unwrap().commands.iter().filter(|c| *c == "set_volume").count() >= 2);
+    }
+
+    #[tokio::test]
+    async fn lets_go_when_another_app_takes_over() {
+        let (mut r, deck) = ready().await;
+        r.control(Control::Play { tracks: abc(), start: Some(1) });
+        r.plays("b").await;
+        let other = serde_json::json!({"type": "track_changed", "item": {"uri": "spotify:track:other"}});
+        deck.lock().unwrap().inject.push(other);
+        r.playback(|p| !p.playing).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(deck.lock().unwrap().heard.len(), 1, "Groove must not fight for the player");
+        r.control(Control::Toggle);
+        r.plays("b").await;
+    }
+
+    #[tokio::test]
+    async fn skips_what_soloist_refuses() {
+        let (mut r, _deck) = ready().await;
+        r.control(Control::Play { tracks: vec![song("unknown", 9000), song("b", 60_000)], start: Some(0) });
+        assert!(r.until(|e| if let Evt::Notice(Tone::Bad, t) = e { Some(t) } else { None }).await.contains("unknown"));
+        r.plays("b").await;
+    }
+
+    #[tokio::test]
+    async fn restarts_after_a_crash() {
+        let (mut r, deck) = ready().await;
+        r.control(Control::Play { tracks: abc(), start: Some(1) });
+        r.plays("b").await;
+        deck.lock().unwrap().hang_up = true;
+        r.step(|s| matches!(s, Step::Failed(_))).await;
+        r.step(|s| matches!(s, Step::Ready { .. })).await;
+        r.control(Control::Toggle);
+        r.plays("b").await;
+    }
+
+    #[tokio::test]
+    async fn expired_and_broken_versions_are_told_apart() {
+        for (code, expired) in [(10, true), (1, false)] {
+            let (mut r, _deck) = bare(&days_ago(91), Some(code)).await;
+            r.backend.send(Cmd::InstallSoloist { trust: false });
+            r.step(|s| *s == Step::NeedsKey).await;
+            r.control(Control::Key("k".into()));
+            let s = r.step(|s| matches!(s, Step::Expired | Step::Failed(_))).await;
+            assert_eq!(s == Step::Expired, expired, "{s:?}");
+            if let Step::Failed(why) = s {
+                assert!(why.contains("no way"), "{why}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_update_replaces_the_old_version_and_keeps_playing() {
+        let (mut r, _deck) = ready().await;
+        r.control(Control::Play { tracks: abc(), start: Some(1) });
+        r.plays("b").await;
+        r.backend.send(Cmd::InstallSoloist { trust: false });
+        r.step(|s| *s == Step::Starting).await;
+        r.step(|s| matches!(s, Step::Ready { .. })).await;
+        r.plays("b").await;
+        let versions = std::fs::read_dir(r._dir.path().join("data/soloist-app")).unwrap().count();
+        assert_eq!(versions, 1);
+    }
 }

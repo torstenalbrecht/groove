@@ -292,6 +292,9 @@ impl Api {
 /// Adds what to do about the refusals that a new user is likely to meet.
 fn explain(detail: &str) -> String {
     let d = detail.to_lowercase();
+    if d.contains("<html") {
+        return "Spotify blockt diese Internetverbindung. Meist liegt das an einem VPN oder Proxy; ohne geht es in der Regel".into();
+    }
     let hint = if d.contains("premium") {
         "Das Konto, mit dem die App im Spotify-Dashboard angelegt wurde, braucht aktives Premium. Nach einem Abo-Wechsel kann es einige Stunden dauern."
     } else if d.contains("registered") || d.contains("allowlist") {

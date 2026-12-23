@@ -9,6 +9,7 @@ use crate::config::Look;
 use crate::engine::Control;
 use crate::model::*;
 use crate::plan;
+use crate::soloist::{KEY_PAGE, Step};
 use crate::store::{Ranked, Span};
 use eframe::egui::{self, Align, Key, Layout, Modifiers, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
 use std::time::{Duration, Instant};
@@ -533,13 +534,13 @@ impl App {
     fn settings_page(&mut self, ui: &mut Ui) {
         let p = theme::palette(ui.ctx());
         let web = self.web_ready == Some(true);
-        let playback = self.playback_ready == Some(true);
+        let playback = matches!(self.player, Some(Step::Ready { .. }));
         let before = self.settings.clone();
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.set_max_width(620.0);
             ui.label(RichText::new(if web { "Einstellungen" } else { "Groove einrichten" }).font(theme::strong(28.0)));
             if !web {
-                ui.weak("Groove braucht Spotify Premium und zwei Anmeldungen: eine für die Bibliothek, eine für den Ton.");
+                ui.weak("Groove braucht Spotify Premium und richtet zwei Dinge ein: die Bibliothek und die Wiedergabe.");
             }
             if let Some(why) = self.login_problem.clone() {
                 ui.add_space(12.0);
@@ -583,17 +584,6 @@ impl App {
                     }
                 });
             }
-            section(ui, "Wiedergabe", playback);
-            if playback {
-                ui.label("Groove spielt den Ton selbst ab.");
-            } else {
-                ui.label("Der Ton kommt über librespot, eine freie, von Spotify nicht unterstützte Bibliothek. Spotify zeigt bei dieser Anmeldung deshalb einen anderen App-Namen an.");
-                let text = "Wiedergabe anmelden";
-                let clicked = if web { ui.add(theme::primary(ui, text)).clicked() } else { ui.button(text).clicked() };
-                if clicked {
-                    self.backend.send(Cmd::LoginPlayback);
-                }
-            }
             if self.login_running {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -601,23 +591,17 @@ impl App {
                 });
             }
 
+            self.player_section(ui, web);
+
             ui.add_space(14.0);
             ui.label(RichText::new("Klang").font(theme::strong(16.0)));
-            ui.horizontal(|ui| {
-                for (rate, name) in [(96, "Sparsam (96 kbit/s)"), (160, "Normal (160)"), (320, "Hoch (320)")] {
-                    ui.radio_value(&mut self.settings.bitrate, rate, name);
-                }
-            });
             ui.checkbox(&mut self.settings.normalise, "Lautstärke zwischen Songs angleichen");
             ui.horizontal(|ui| {
                 ui.label("Zwischenspeicher für Musik");
-                for (mb, name) in [(0, "aus"), (512, "512 MB"), (2048, "2 GB"), (8192, "8 GB")] {
+                for (mb, name) in [(512, "512 MB"), (2048, "2 GB"), (8192, "8 GB")] {
                     ui.radio_value(&mut self.settings.audio_cache_mb, mb, name);
                 }
             });
-            if playback && ui.button("Audioausgabe neu öffnen").on_hover_text("Nach dem Wechsel von Kopfhörer oder Lautsprecher").clicked() {
-                self.control(Control::ReopenAudio);
-            }
 
             ui.add_space(14.0);
             ui.label(RichText::new("Aussehen und Verlauf").font(theme::strong(16.0)));
@@ -635,7 +619,7 @@ impl App {
                 if ui.button("Von Spotify abmelden").clicked() {
                     self.backend.send(Cmd::Logout);
                 }
-                ui.weak("Entfernt beide Anmeldungen von diesem Rechner. Verlauf und Sicherungen bleiben.");
+                ui.weak("Entfernt die Anmeldung und den API-Schlüssel von diesem Rechner. Verlauf und Sicherungen bleiben.");
             }
             ui.add_space(18.0);
             ui.label(RichText::new("Leertaste: Pause · Strg/⌘ K: Suche · Strg/⌘ F: Filtern · Strg/⌘ ← →: Song wechseln · Strg/⌘ R: neu laden").color(p.weak).small());
@@ -646,12 +630,109 @@ impl App {
     }
 }
 
+impl App {
+    fn install_button(&self, ui: &mut Ui, text: &str, main: bool) {
+        let clicked = if main { ui.add(theme::primary(ui, text)).clicked() } else { ui.button(text).clicked() };
+        if clicked {
+            self.backend.send(Cmd::InstallSoloist { trust: false });
+        }
+    }
+
+    fn player_section(&mut self, ui: &mut Ui, web: bool) {
+        let p = theme::palette(ui.ctx());
+        let step = self.player.clone().unwrap_or(Step::Starting);
+        section(ui, "Wiedergabe", matches!(step, Step::Ready { .. }));
+        if self.installing {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Soloist wird von Spotify geladen und geprüft …");
+            });
+            return;
+        }
+        match step {
+            Step::Missing => {
+                ui.label("Den Ton liefert Soloist, Spotifys eigener Player ohne Fenster. Groove lädt ihn direkt von Spotify und startet ihn im Hintergrund.");
+                self.install_button(ui, "Soloist installieren", web);
+            }
+            Step::Expired => {
+                ui.label("Diese Version von Soloist ist abgelaufen. Spotify begrenzt jede auf 90 Tage.");
+                self.install_button(ui, "Soloist aktualisieren", true);
+            }
+            Step::NeedsKey => {
+                ui.label("Soloist braucht einmalig einen eigenen API-Schlüssel. Das ist nicht die Client-ID von oben.");
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label("1. Auf der Seite");
+                    ui.hyperlink_to("Soloist API Key", KEY_PAGE);
+                    ui.label("einen Schlüssel erzeugen und kopieren.");
+                });
+                ui.label("2. Hier einfügen. Groove reicht ihn an Soloist weiter und speichert ihn selbst nicht:");
+                ui.horizontal(|ui| {
+                    let field = egui::TextEdit::singleline(&mut self.api_key).password(true).hint_text("API-Schlüssel");
+                    ui.add(field.desired_width(300.0));
+                    let b = theme::primary(ui, "Speichern");
+                    if ui.add_enabled(!self.api_key.trim().is_empty(), b).clicked() {
+                        let key = std::mem::take(&mut self.api_key);
+                        self.control(Control::Key(key));
+                    }
+                });
+            }
+            Step::Starting => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Soloist startet …");
+                });
+            }
+            Step::Pairing => {
+                ui.label("Jetzt noch einmalig verbinden:");
+                ui.label("1. Die Spotify-App öffnen, auf diesem Rechner oder auf dem Handy im selben WLAN.");
+                ui.label("2. Dort bei den Geräten „Groove“ auswählen und kurz einen Song starten.");
+                ui.weak("Danach wird die Spotify-App nicht mehr gebraucht. Taucht „Groove“ nicht auf, prüfe VPN, Firewall und unter macOS die Freigabe für das lokale Netzwerk.");
+                if ui.button("Anderen API-Schlüssel eingeben").clicked() {
+                    self.player = Some(Step::NeedsKey);
+                }
+            }
+            Step::Ready { days_left } => {
+                ui.label("Groove spielt über Soloist, die Spotify-App muss nicht laufen.");
+                if let Some(d) = days_left {
+                    let days = if d == 1 { "1 Tag".to_owned() } else { format!("{} Tage", d.max(0)) };
+                    let color = if d <= 10 { p.bad } else { p.weak };
+                    ui.label(RichText::new(format!("Diese Version läuft noch {days}.")).color(color));
+                }
+                ui.horizontal(|ui| {
+                    self.install_button(ui, "Soloist aktualisieren", days_left.is_some_and(|d| d <= 10));
+                    if ui
+                        .button("Neu starten")
+                        .on_hover_text("Hilft zum Beispiel nach einem Wechsel des Kopfhörers")
+                        .clicked()
+                    {
+                        self.control(Control::Restart);
+                    }
+                });
+            }
+            Step::Failed(why) => {
+                ui.label(RichText::new("Soloist läuft nicht:").color(p.bad));
+                ui.add(egui::Label::new(why).wrap().selectable(true));
+                ui.horizontal(|ui| {
+                    if ui.add(theme::primary(ui, "Noch einmal starten")).clicked() {
+                        self.control(Control::Restart);
+                    }
+                    if ui.button("Anderen API-Schlüssel eingeben").clicked() {
+                        self.player = Some(Step::NeedsKey);
+                    }
+                    self.install_button(ui, "Soloist aktualisieren", false);
+                });
+            }
+        }
+    }
+}
+
 fn section(ui: &mut Ui, title: &str, ready: bool) {
     let p = theme::palette(ui.ctx());
     ui.add_space(14.0);
     ui.horizontal(|ui| {
         ui.label(RichText::new(title).font(theme::strong(16.0)));
-        let (text, color) = if ready { ("bereit", p.accent) } else { ("noch nicht angemeldet", p.weak) };
+        let (text, color) = if ready { ("bereit", p.accent) } else { ("noch nicht eingerichtet", p.weak) };
         ui.label(RichText::new(text).color(color));
     });
 }
