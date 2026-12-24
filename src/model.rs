@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Kind {
     #[default]
     Track,
@@ -16,9 +16,11 @@ pub enum Kind {
     Local,
     /// Spotify returned no item for this position.
     Missing,
+    /// Music file on this computer, played without Spotify.
+    File,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Track {
     pub uri: String,
     pub name: String,
@@ -37,7 +39,7 @@ pub struct Named {
     pub name: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Playlist {
     pub id: String,
     pub name: String,
@@ -45,10 +47,11 @@ pub struct Playlist {
     pub owner_name: String,
     pub collaborative: bool,
     pub total: u32,
+    pub snapshot: String,
     pub cover: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Album {
     pub id: String,
     pub name: String,
@@ -57,7 +60,7 @@ pub struct Album {
     pub cover: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Artist {
     pub id: String,
     pub name: String,
@@ -134,7 +137,7 @@ impl Track {
     }
 
     pub fn playable(&self) -> bool {
-        self.kind == Kind::Track && !self.uri.is_empty()
+        matches!(self.kind, Kind::Track | Kind::File) && !self.uri.is_empty()
     }
 
     pub fn artist_line(&self) -> String {
@@ -153,6 +156,7 @@ impl Playlist {
             owner_name: text(&v["owner"], "display_name"),
             collaborative: v["collaborative"].as_bool().unwrap_or(false),
             total: total.unwrap_or(0) as u32,
+            snapshot: text(v, "snapshot_id"),
             cover: cover(&v["images"]),
         }
     }

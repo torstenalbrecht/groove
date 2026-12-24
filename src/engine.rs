@@ -2,7 +2,8 @@
 
 use crate::backend::{Emit, Evt, Tone};
 use crate::config::{Paths, Settings};
-use crate::model::Track;
+use crate::files::FilePlayer;
+use crate::model::{Kind, Track};
 use crate::queue::{Queue, Repeat};
 use crate::soloist::{self, Order, Setup, StartError, Step};
 use crate::store::{Play, Store};
@@ -140,6 +141,16 @@ enum Output {
     Silent(mpsc::UnboundedSender<crate::fake::Tape>),
 }
 
+/// Who is (or was last) in charge of the sound.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Deck {
+    Spotify,
+    Files,
+}
+
+/// Marks messages from the file player, which is never replaced.
+const FILES: u32 = u32::MAX;
+
 pub struct Engine {
     paths: Paths,
     settings: Settings,
@@ -148,11 +159,14 @@ pub struct Engine {
     emit: Emit,
     queue: Queue,
     out: Output,
+    files: FilePlayer,
+    deck: Deck,
+    #[cfg_attr(not(any(test, feature = "demo")), expect(dead_code, reason = "only the demo and the tests are silent"))]
     silent: bool,
     listen: Listen,
     state: Playback,
     /// Loads that the player has not confirmed yet. Until then its messages are about an older song.
-    pending: u32,
+    pending: [u32; 2],
     failures: u32,
     retry_at: Option<Instant>,
     started_at: Instant,
@@ -176,7 +190,13 @@ impl Engine {
         let (tx, rx) = mpsc::unbounded_channel();
         let (sound_tx, sound_rx) = mpsc::unbounded_channel();
         let state = Playback { volume: settings.volume, ..Default::default() };
+        let say = sound_tx.clone();
+        let files = FilePlayer::start(settings.volume, settings.normalise, silent, move |s| {
+            let _ = say.send((FILES, s));
+        });
         let engine = Engine {
+            files,
+            deck: Deck::Spotify,
             setup: Setup::read(&paths),
             paths,
             settings,
@@ -187,7 +207,7 @@ impl Engine {
             silent,
             listen: Listen::default(),
             state,
-            pending: 0,
+            pending: [0; 2],
             failures: 0,
             retry_at: None,
             started_at: Instant::now(),
@@ -229,8 +249,9 @@ impl Engine {
                     }
                 },
                 Some((generation, s)) = sounds.recv() => {
-                    if generation == self.generation {
-                        if let Err(e) = self.sound(s).await {
+                    if generation == self.generation || generation == FILES {
+                        let deck = if generation == FILES { Deck::Files } else { Deck::Spotify };
+                        if let Err(e) = self.sound(s, deck).await {
                             self.fail("Wiedergabe", &e);
                         }
                         self.publish();
@@ -302,7 +323,12 @@ impl Engine {
         let say = self.sounds();
         match soloist::start(&self.setup, &self.paths, &self.settings, self.state.volume, say).await {
             Ok(player) => {
-                self.pending = 0;
+                if let Some(d) = player.expires_in {
+                    let age = chrono::Duration::days(soloist::LIFETIME_DAYS - d);
+                    self.setup.built = Some(chrono::Local::now().date_naive() - age);
+                    self.setup.write(&self.paths)?;
+                }
+                self.pending[Deck::Spotify as usize] = 0;
                 self.out = Output::Soloist { paired: player.paired_at_start, player };
                 self.retry_at = None;
                 self.started_at = Instant::now();
@@ -410,6 +436,7 @@ impl Engine {
             Control::Seek(ms) => self.seek(ms),
             Control::Volume(v) => {
                 self.state.volume = v.clamp(0.0, 1.0);
+                self.files.send(Order::Volume(self.state.volume));
                 if let Output::Soloist { player, .. } = &self.out {
                     player.send(Order::Volume(self.state.volume));
                 }
@@ -417,8 +444,8 @@ impl Engine {
             Control::Shuffle(on) => self.queue.set_shuffle(on),
             Control::Repeat(r) => self.queue.repeat = r,
             Control::Installed(new) => {
-                let (at, playing) = (self.state.position(), self.state.playing);
-                self.stop();
+                let (at, playing) = (self.state.position(), self.streaming());
+                self.stop_stream();
                 self.setup = Setup { key: self.setup.key, ..new };
                 self.setup.write(&self.paths)?;
                 (self.emit)(Evt::Notice(Tone::Good, "Soloist ist auf dem neuesten Stand".into()));
@@ -433,7 +460,7 @@ impl Engine {
             }
             Control::Key(key) => {
                 let program = self.setup.program.clone().context("Soloist ist nicht installiert")?;
-                self.stop();
+                self.stop_stream();
                 self.close().await;
                 let data = self.paths.soloist_data();
                 std::fs::create_dir_all(&data)?;
@@ -446,7 +473,7 @@ impl Engine {
                 self.connect().await?;
             }
             Control::Logout => {
-                self.stop();
+                self.stop_stream();
                 self.close().await;
                 // Removes the key and the session. The program itself can stay.
                 let _ = std::fs::remove_dir_all(self.paths.soloist_data());
@@ -458,6 +485,7 @@ impl Engine {
                 let sound = |s: &Settings| (s.normalise, s.audio_cache_mb);
                 let restart = sound(&s) != sound(&self.settings) && matches!(self.out, Output::Soloist { .. });
                 self.settings = s;
+                self.files.set_normalise(self.settings.normalise);
                 if restart {
                     self.restart().await?;
                 }
@@ -473,12 +501,17 @@ impl Engine {
             return Ok(());
         }
         let was_playing = self.state.playing;
-        if !was_playing && (!self.healthy() || self.listen.song.is_none()) {
+        let able = self.deck == Deck::Files || self.healthy();
+        if !was_playing && (!able || self.listen.song.is_none()) {
             // After standby or at the end of the list there is nothing to resume: load again.
             let at = self.state.position();
             let t = self.queue.current().cloned();
             let end = t.as_ref().map_or(0, |t| t.duration_ms);
             return self.load(t, if at + 1000 >= end { 0 } else { at }).await;
+        }
+        if self.deck == Deck::Files {
+            self.files.send(Order::Play(!was_playing));
+            return Ok(());
         }
         match &self.out {
             Output::None => {}
@@ -490,6 +523,10 @@ impl Engine {
     }
 
     fn seek(&mut self, ms: u32) {
+        if self.deck == Deck::Files {
+            self.files.send(Order::Seek(ms));
+            return self.set_position(ms);
+        }
         match &self.out {
             Output::None => return,
             Output::Soloist { player, .. } => player.send(Order::Seek(ms)),
@@ -505,8 +542,8 @@ impl Engine {
     }
 
     async fn restart(&mut self) -> Result<()> {
-        let (at, playing) = (self.state.position(), self.state.playing);
-        self.stop();
+        let (at, playing) = (self.state.position(), self.streaming());
+        self.stop_stream();
         self.connect().await?;
         if playing {
             self.load(self.queue.current().cloned(), at).await?;
@@ -514,11 +551,31 @@ impl Engine {
         Ok(())
     }
 
+    fn streaming(&self) -> bool {
+        self.deck == Deck::Spotify && self.state.playing
+    }
+
+    /// Own files play on while Soloist is being set up.
+    fn stop_stream(&mut self) {
+        if self.deck == Deck::Spotify {
+            self.stop();
+        }
+    }
+
+    fn silence(&self, deck: Deck) {
+        match (deck, &self.out) {
+            (Deck::Files, _) => self.files.send(Order::Stop),
+            (Deck::Spotify, Output::None) => {}
+            (Deck::Spotify, Output::Soloist { player, .. }) => player.send(Order::Stop),
+            #[cfg(any(test, feature = "demo"))]
+            (Deck::Spotify, Output::Silent(tape)) => drop(tape.send(crate::fake::Tape::Stop)),
+        }
+    }
+
     fn stop(&mut self) {
         self.finish_listen();
-        if let Output::Soloist { player, .. } = &self.out {
-            player.send(Order::Stop);
-        }
+        self.silence(Deck::Files);
+        self.silence(Deck::Spotify);
         self.waiting = None;
         self.state.playing = false;
         self.state.loading = false;
@@ -545,6 +602,17 @@ impl Engine {
         self.state.loading = true;
         self.publish();
         self.waiting = None;
+        let deck = if t.kind == Kind::File { Deck::Files } else { Deck::Spotify };
+        if deck != self.deck {
+            self.silence(self.deck);
+            self.deck = deck;
+        }
+        if deck == Deck::Files {
+            self.pending[deck as usize] += 1;
+            self.files.send(Order::Load { uri: t.uri.clone(), at, duration: t.duration_ms });
+            self.listen.begin(&t);
+            return Ok(());
+        }
         let running = matches!(&self.out, Output::Soloist { player, .. } if player.alive());
         if !self.healthy() && !running {
             self.connect().await?;
@@ -556,7 +624,7 @@ impl Engine {
             self.waiting = Some(at);
             return Ok(());
         }
-        self.pending += 1;
+        self.pending[deck as usize] += 1;
         match &self.out {
             Output::None => {}
             Output::Soloist { player, .. } => {
@@ -571,16 +639,22 @@ impl Engine {
 
     // ---- messages from the player -----------------------------------------------------------
 
-    async fn sound(&mut self, s: Sound) -> Result<()> {
+    async fn sound(&mut self, s: Sound, from: Deck) -> Result<()> {
+        let pending = &mut self.pending[from as usize];
         if matches!(s, Sound::Accepted) {
-            self.pending = self.pending.saturating_sub(1);
+            *pending = pending.saturating_sub(1);
             return Ok(());
         }
+        let outdated = *pending > 0 || from != self.deck;
         match s {
             Sound::Accepted => {}
             Sound::Ready(now) => {
-                if let Output::Soloist { paired, .. } = &mut self.out {
+                if let Output::Soloist { paired, player } = &mut self.out {
                     *paired = now;
+                    if now {
+                        // Soloist refuses this before it is connected to an account.
+                        player.send(Order::Volume(self.state.volume));
+                    }
                 }
                 self.step(if now { self.ready() } else { Step::Pairing });
                 if now && let Some(at) = self.waiting.take() {
@@ -588,11 +662,13 @@ impl Engine {
                 }
             }
             Sound::Gone { expired, why } => {
-                let at = self.state.position();
-                self.stop();
-                self.set_position(at);
+                if self.deck == Deck::Spotify {
+                    let at = self.state.position();
+                    self.stop();
+                    self.set_position(at);
+                }
                 self.out = Output::None;
-                self.pending = 0;
+                self.pending[Deck::Spotify as usize] = 0;
                 if expired {
                     self.step(Step::Expired);
                 } else {
@@ -605,7 +681,7 @@ impl Engine {
                 }
                 bail!("Soloist hat sich unerwartet beendet");
             }
-            _ if self.pending > 0 => {}
+            _ if outdated => {}
             Sound::Loading(ms) => {
                 self.listen.pause(Instant::now());
                 self.state.loading = true;
@@ -643,7 +719,7 @@ impl Engine {
             Sound::Unavailable => {
                 let name = self.queue.current().map(|t| t.name.clone()).unwrap_or_default();
                 self.failures += 1;
-                if !self.healthy() && self.failures == 1 {
+                if from == Deck::Spotify && !self.healthy() && self.failures == 1 {
                     let at = self.state.position();
                     return self.load(self.queue.current().cloned(), at).await;
                 }

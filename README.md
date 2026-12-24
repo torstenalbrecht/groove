@@ -2,7 +2,7 @@
 
 # Groove
 
-Ein schlanker Spotify-Player für den Desktop, geschrieben in Rust. Musik, Playlists und eine lokale Hörstatistik, sonst nichts: keine Podcasts, keine Hörbücher, keine Empfehlungen.
+Ein schlanker Spotify-Player für den Desktop, geschrieben in Rust. Musik von Spotify und aus eigenen Dateien, Playlists und eine lokale Hörstatistik, sonst nichts: keine Podcasts, keine Hörbücher, keine Empfehlungen.
 
 ![Groove](docs/groove.png)
 
@@ -23,7 +23,7 @@ sh macos/bundle.sh
 open target/Groove.app
 ```
 
-Unter Linux vorher die Entwicklungspakete installieren, auf Debian und Ubuntu: `sudo apt install build-essential pkg-config libssl-dev`.
+Unter Linux vorher die Entwicklungspakete installieren, auf Debian und Ubuntu: `sudo apt install build-essential pkg-config libasound2-dev libssl-dev`.
 
 Ohne Spotify-Konto ansehen, mit erfundener Musik und ohne Ton:
 
@@ -50,11 +50,26 @@ Soloist gibt es für Macs mit Apple-Chip ab macOS 13 und für Linux. Unter Windo
 - vor jedem Entfernen, Umsortieren und Löschen eine Sicherung anlegen, die sich als neue Playlist wiederherstellen lässt
 - als CSV speichern
 
+**Eigene Musik**
+- Ordner in den Einstellungen auswählen oder auf das Fenster ziehen
+- MP3, FLAC, M4A (AAC und ALAC), OGG Vorbis, WAV und AIFF; Opus und kopiergeschützte Dateien nicht
+- läuft ohne Spotify-Anmeldung und ohne Soloist und lässt sich mit Spotify-Songs in einer Warteschlange mischen
+- ReplayGain-Angaben werden beachtet, wenn „Lautstärke angleichen“ an ist
+
 **Hörstatistik**
 - Hörzeit pro Tag oder Monat und nach Uhrzeit, meistgehörte Songs und Künstler
 - gezählt wird die tatsächlich hörbare Zeit; als Wiedergabe gilt ein Song ab 30 Sekunden
 - liegt nur in einer SQLite-Datei auf diesem Rechner; abschaltbar, löschbar, als CSV exportierbar
 - erfasst nur, was in Groove läuft
+
+## Privatsphäre
+
+Was du über Spotify hörst, erfährt Spotify immer. Groove schickt aber nur, was nötig ist:
+
+- Eigene Dateien werden ganz ohne Netz gelesen und gespielt.
+- Beim Tippen durchsucht Groove nur diesen Rechner. Erst Enter fragt Spotify.
+- Bibliothek, geöffnete Playlists und Alben liegen als Kopie auf dem Rechner. Von selbst fragt Groove höchstens einmal am Tag nach Neuem, sonst über „Neu von Spotify laden“ oder ⌘R. Vor jeder Änderung an einer Playlist wird geprüft, ob die Kopie noch stimmt.
+- Groove selbst sendet keine Nutzungsdaten. Ob Soloist das tut, dokumentiert Spotify nicht.
 
 ## Grenzen
 
@@ -63,7 +78,7 @@ Soloist gibt es für Macs mit Apple-Chip ab macOS 13 und für Linux. Unter Windo
 - **Andere Programme auf demselben Rechner** könnten Soloist steuern, solange es läuft: Seine lokale Schnittstelle kennt kein Passwort.
 - **Einzelne Duplikate:** Spotify löscht immer alle Vorkommen eines Songs. Groove setzt die übrigen an ihre Stelle zurück; sie tragen danach das heutige Datum.
 - **Sortieren** besteht aus einzelnen Verschiebungen. Bei sehr langen Playlists dauert das Minuten. Dafür bleiben „Hinzugefügt am“ und lokale Dateien erhalten.
-- **Lokale Dateien** werden angezeigt, aber nicht abgespielt.
+- **Lokale Dateien in Spotify-Playlists** werden angezeigt, aber dort nicht abgespielt. Eigene Dateien lassen sich nicht in Spotify-Playlists aufnehmen.
 - **Von Spotify zusammengestellte Playlists** gibt die Web API nicht heraus.
 - **Medientasten** werden noch nicht unterstützt.
 
@@ -84,6 +99,7 @@ Die Anmeldedaten liegen unverschlüsselt in Dateien, deren Ordner nur für das e
 | `plan.rs`, `queue.rs` | Reine Logik: Playlist-Änderungen planen, Warteschlange |
 | `api.rs`, `auth.rs` | Web API, Anmeldung mit PKCE |
 | `engine.rs` | Wiedergabe und Warteschlange, misst die Hörzeit |
+| `files.rs` | Eigene Musik: Ordner lesen, Tags, Wiedergabe |
 | `soloist.rs` | Soloist installieren, starten und steuern |
 | `store.rs` | SQLite: Verlauf, Statistik, Sicherungen |
 | `backend.rs` | Verbindet alles; die Oberfläche schickt `Cmd` und erhält `Evt` |

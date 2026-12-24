@@ -24,7 +24,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 
 pub const KEY_PAGE: &str = "https://developer.spotify.com/dashboard/soloist";
 /// Spotify's builds stop working 90 days after they were made and then exit with code 10.
-const LIFETIME_DAYS: i64 = 90;
+pub const LIFETIME_DAYS: i64 = 90;
 const EXPIRED: i32 = 10;
 /// Start the next song this long before the end, so that no recommendation slips in.
 const HANDOVER: Duration = Duration::from_millis(150);
@@ -190,8 +190,17 @@ fn build_date(text: &str, today: NaiveDate) -> Option<NaiveDate> {
         text.split(|c: char| c.is_whitespace() || "()[],;".contains(c)).filter(|w| !w.is_empty()).collect();
     // `2026-12-01T10:00:00Z` or the C compiler's `Dec  1 2026`.
     let iso = words.iter().filter_map(|w| NaiveDate::parse_from_str(w.get(..10)?, "%Y-%m-%d").ok());
+    // Soloist 2.1 prints `build 1798027372 (20261223)`.
+    let compact = words.iter().filter(|w| w.len() == 8).filter_map(|w| NaiveDate::parse_from_str(w, "%Y%m%d").ok());
     let c_style = words.windows(3).filter_map(|w| NaiveDate::parse_from_str(&w.join(" "), "%b %d %Y").ok());
-    iso.chain(c_style).find(|d| *d <= today + chrono::Duration::days(1) && *d > today - chrono::Duration::days(400))
+    iso.chain(compact)
+        .chain(c_style)
+        .find(|d| *d <= today + chrono::Duration::days(1) && *d > today - chrono::Duration::days(400))
+}
+
+/// Soloist says at every start how long it will still work.
+fn expiry(line: &str) -> Option<i64> {
+    line.split_once("expires in ")?.1.split_whitespace().next()?.parse().ok()
 }
 
 /// Hands the key to Soloist through its input, so that it never shows up in the process list.
@@ -310,6 +319,8 @@ pub enum Order {
 
 pub struct Player {
     pub paired_at_start: bool,
+    /// Days until this build stops working, in its own words.
+    pub expires_in: Option<i64>,
     orders: mpsc::UnboundedSender<Order>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -392,6 +403,7 @@ pub async fn start(
             }
         }
     };
+    let expires_in = process.log.lock().unwrap_or_else(|e| e.into_inner()).iter().find_map(|l| expiry(l));
     let (orders, rx) = mpsc::unbounded_channel();
     say(Sound::Ready(logged_in));
     let driver = Driver {
@@ -405,9 +417,7 @@ pub async fn start(
         since: None,
     };
     let task = tokio::spawn(driver.run(rx, process));
-    let player = Player { paired_at_start: logged_in, orders, task };
-    player.send(Order::Volume(volume));
-    Ok(player)
+    Ok(Player { paired_at_start: logged_in, expires_in, orders, task })
 }
 
 fn percent(v: f32) -> u8 {
@@ -747,6 +757,10 @@ mod tests {
         assert_eq!(build_date("Soloist 2.0.0.5\nbuilt 2026-12-01T10:00:00Z ä", today), day(12, 1));
         assert_eq!(build_date("spec 2011-01-01, build 2026-11-30", today), day(11, 30));
         assert_eq!(build_date("Build: Dec  1 2026 10:00:00", today), day(12, 1));
+        let real = "soloist 2.1.1.8 build 1798027372 (20261223) (gf827bc67b2) (macos/aarch64)";
+        assert_eq!(build_date(real, today), day(12, 23));
+        assert_eq!(expiry("2026-12-23 17:28:52.923: client expires in 89 days"), Some(89));
+        assert_eq!(expiry("ready, device_name=Groove"), None);
         assert_eq!(build_date("soloist 2.0", today), None);
     }
 

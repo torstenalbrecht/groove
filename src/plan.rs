@@ -148,7 +148,7 @@ pub fn duplicates(tracks: &[impl AsRef<Track>]) -> Vec<usize> {
     let mut out = Vec::new();
     for (i, t) in tracks.iter().enumerate() {
         let t = t.as_ref();
-        if !matches!(t.kind, Kind::Track | Kind::Local) || t.uri.is_empty() {
+        if !matches!(t.kind, Kind::Track | Kind::Local | Kind::File) || t.uri.is_empty() {
             continue;
         }
         let mut dup = !exact.insert(t.uri.clone());

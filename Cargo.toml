@@ -1,6 +1,6 @@
 [package]
 name = "groove"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.92"
 description = "Schlanker Spotify-Player für den Desktop: Musik, Playlists, lokale Hörstatistik"
@@ -17,10 +17,13 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 env_logger = { version = "0.11", default-features = false }
 flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+lofty = "0.26"
 log = "0.4"
 open = "5"
 rand = "0.9"
 reqwest = { version = "0.12", features = ["json"] }
+rfd = "0.18"
+rodio = { version = "0.23", default-features = false, features = ["playback", "flac", "mp3", "mp4", "symphonia-aiff", "symphonia-alac", "vorbis", "wav"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

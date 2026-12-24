@@ -337,7 +337,7 @@ impl SongList {
             ui.painter().galley(pos2(rect.left() + x, y - g.size().y / 2.0), g, color);
         };
         let second = match t.kind {
-            Kind::Track => t.artist_line(),
+            Kind::Track | Kind::File => t.artist_line(),
             Kind::Local => format!("{} · lokale Datei, hier nicht abspielbar", t.artist_line()),
             Kind::Episode => "Podcast-Folge, wird übersprungen".into(),
             Kind::Missing => "Spotify liefert dazu nichts mehr".into(),
@@ -363,6 +363,9 @@ impl SongList {
         }
         if ui.button("Einreihen").clicked() {
             asks.push(Ask::Enqueue);
+        }
+        if t.kind == Kind::File {
+            return;
         }
         ui.menu_button("Zu Playlist hinzufügen", |ui| add_menu(ui, targets, asks));
         if ui.button("Zu Lieblingssongs").clicked() {

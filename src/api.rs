@@ -174,6 +174,13 @@ impl Api {
         }
     }
 
+    /// Number of liked songs and the newest ones; enough to see whether anything changed.
+    pub async fn liked_head(&self) -> Result<(usize, Vec<Track>)> {
+        let v = self.get("/me/tracks", &[("limit", "50".into()), ("offset", "0".into())]).await?;
+        let items = v["items"].as_array().map(|a| a.iter().map(Track::parse_entry).collect()).unwrap_or_default();
+        Ok((v["total"].as_u64().unwrap_or(0) as usize, items))
+    }
+
     pub async fn liked(&self, mut page: impl FnMut(Vec<Track>)) -> Result<()> {
         self.pages("/me/tracks", 50, &[], |p| page(p.iter().map(Track::parse_entry).collect())).await
     }
@@ -245,11 +252,6 @@ impl Api {
             self.call(method.clone(), "/me/library", &[("uris", uris[r].join(","))], None).await?;
         }
         Ok(())
-    }
-
-    pub async fn is_saved(&self, uri: &str) -> Result<bool> {
-        let v = self.get("/me/library/contains", &[("uris", uri.to_owned())]).await?;
-        Ok(v[0].as_bool().unwrap_or(false))
     }
 
     pub async fn create_playlist(&self, name: &str) -> Result<Playlist> {

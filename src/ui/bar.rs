@@ -4,7 +4,7 @@ use super::App;
 use super::theme::{self, IconButton, icon, line};
 use crate::backend::Cmd;
 use crate::engine::Control;
-use crate::model::clock;
+use crate::model::{Kind, clock};
 use crate::queue::Repeat;
 use eframe::egui::{self, Align, Layout, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 
@@ -46,11 +46,14 @@ impl App {
         let heart_x = x + title.size().x.max(artist.size().x) + 8.0;
         ui.painter().galley(pos2(x, r.center().y - title.size().y - 1.0), title, p.text);
         ui.painter().galley(pos2(x, r.center().y + 2.0), artist, p.weak);
-        let saved = self.saved.get(&t.uri).copied().unwrap_or(false);
+        if t.kind == Kind::File {
+            return;
+        }
+        let saved = self.liked.contains(&t.uri);
         let label = if saved { "Aus Lieblingssongs entfernen" } else { "Zu Lieblingssongs" };
         let at = Rect::from_center_size(pos2(heart_x + 15.0, r.center().y), vec2(30.0, 30.0));
         if ui.put(at, IconButton::new(icon::HEART, label).filled(saved).active(saved)).clicked() {
-            self.backend.send(Cmd::Save { uris: vec![t.uri.clone()], saved: !saved });
+            self.backend.send(Cmd::Save { tracks: vec![t.clone()], saved: !saved });
         }
     }
 

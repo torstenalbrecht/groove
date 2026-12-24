@@ -80,6 +80,8 @@ pub struct Settings {
     pub audio_cache_mb: u64,
     pub volume: f32,
     pub record_history: bool,
+    /// Folders with the user's own music.
+    pub music: Vec<PathBuf>,
     pub look: Look,
 }
 
@@ -91,6 +93,7 @@ impl Default for Settings {
             audio_cache_mb: 512,
             volume: 0.7,
             record_history: true,
+            music: Vec::new(),
             look: Look::System,
         }
     }

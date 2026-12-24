@@ -10,6 +10,7 @@ mod engine;
 mod fake;
 #[cfg(test)]
 mod fake_soloist;
+mod files;
 mod model;
 mod plan;
 mod queue;
@@ -75,7 +76,18 @@ async fn demo_setup() -> Result<(Paths, Endpoints)> {
     if !std::env::args().any(|a| a == "--login") {
         config::write_json(&paths.token(), &token)?;
     }
-    config::write_json(&paths.settings(), &Settings { client_id: "0".repeat(32), ..Default::default() })?;
+    let music = root.join("Musik");
+    for (n, title, artist, album) in [
+        (1, "Rückkopplung", "Kellerband Süd", "Demo 2009"),
+        (2, "Verstärker kaputt", "Kellerband Süd", "Demo 2009"),
+        (3, "Dritter Anlauf", "Kellerband Süd", "Demo 2009"),
+        (1, "Regen auf dem Zelt", "Feldaufnahmen", "Sommer am See"),
+        (2, "Kraniche", "Feldaufnahmen", "Sommer am See"),
+    ] {
+        fake::make_song(&music.join(album), n, title, artist, album, 95.0 + n as f32 * 23.0)?;
+    }
+    let settings = Settings { client_id: "0".repeat(32), music: vec![music], ..Default::default() };
+    config::write_json(&paths.settings(), &settings)?;
     Ok((
         paths,
         Endpoints { api: format!("{base}/v1"), accounts: base, soloist: None, silent: true, browser: fake::browser },

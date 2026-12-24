@@ -21,6 +21,7 @@ pub enum Tape {
     Load(u32, u32),
     Play(bool),
     Seek(u32),
+    Stop,
 }
 
 /// Behaves like the player, but only the clock runs.
@@ -46,6 +47,7 @@ pub fn tape(say: impl Fn(Sound) + Send + 'static) -> mpsc::UnboundedSender<Tape>
                         }
                         Some(Tape::Play(true)) => { since.get_or_insert_with(Instant::now); say(Sound::Playing(now)); }
                         Some(Tape::Play(false)) => { (pos, since) = (now, None); say(Sound::Paused(now)); }
+                        Some(Tape::Stop) => since = None,
                         Some(Tape::Seek(p)) => {
                             pos = p;
                             since = since.map(|_| Instant::now());
@@ -532,4 +534,49 @@ pub fn invent_history(store: &crate::store::Store, world: &World) -> anyhow::Res
         }
     }
     Ok(())
+}
+
+/// Writes a short tagged file with a quiet tone.
+pub fn make_song(
+    dir: &std::path::Path,
+    number: u32,
+    title: &str,
+    artist: &str,
+    album: &str,
+    seconds: f32,
+) -> anyhow::Result<std::path::PathBuf> {
+    use lofty::config::WriteOptions;
+    use lofty::tag::{Accessor, Tag, TagExt, TagType};
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(format!("{number:02} {title}.wav"));
+    const RATE: u32 = 8000;
+    let samples = (RATE as f32 * seconds) as u32;
+    let mut raw = Vec::with_capacity(samples as usize * 2 + 44);
+    raw.extend(b"RIFF");
+    raw.extend((36 + samples * 2).to_le_bytes());
+    raw.extend(b"WAVEfmt ");
+    raw.extend(16u32.to_le_bytes());
+    for v in [1u16, 1] {
+        raw.extend(v.to_le_bytes());
+    }
+    raw.extend(RATE.to_le_bytes());
+    raw.extend((RATE * 2).to_le_bytes());
+    for v in [2u16, 16] {
+        raw.extend(v.to_le_bytes());
+    }
+    raw.extend(b"data");
+    raw.extend((samples * 2).to_le_bytes());
+    let pitch = 220.0 + number as f32 * 40.0;
+    raw.extend((0..samples).flat_map(|i| {
+        let wave = (i as f32 / RATE as f32 * pitch * std::f32::consts::TAU).sin();
+        ((wave * 3000.0) as i16).to_le_bytes()
+    }));
+    std::fs::write(&path, raw)?;
+    let mut tag = Tag::new(TagType::Id3v2);
+    tag.set_title(title.into());
+    tag.set_artist(artist.into());
+    tag.set_album(album.into());
+    tag.set_track(number);
+    tag.save_to_path(&path, WriteOptions::default())?;
+    Ok(path)
 }

@@ -1,9 +1,12 @@
 //! Local SQLite database: listening history and playlist backups. Nothing leaves this computer.
 
+use crate::files::{Entry, Scan, Stamp};
 use crate::model::Track;
 use anyhow::Result;
 use chrono::{Datelike, Duration, Local, NaiveDate};
 use rusqlite::{Connection, params};
+use serde::{Serialize, de::DeserializeOwned};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -95,6 +98,13 @@ impl Store {
                  reason TEXT NOT NULL,
                  at INTEGER NOT NULL,
                  uris TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, at INTEGER NOT NULL, json TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS files (
+                 path TEXT PRIMARY KEY,
+                 modified INTEGER NOT NULL,
+                 size INTEGER NOT NULL,
+                 json TEXT NOT NULL
              );",
         )?;
         Ok(Store(Mutex::new(db)))
@@ -227,6 +237,82 @@ impl Store {
             csv_line(&mut out, &line);
         }
         Ok(out)
+    }
+
+    // ---- copies of the Spotify library --------------------------------------------------------
+
+    /// The stored copy and when it was made (Unix seconds).
+    pub fn cached<T: DeserializeOwned>(&self, key: &str) -> Option<(T, i64)> {
+        let row = self
+            .db()
+            .query_row("SELECT json, at FROM cache WHERE key = ?1", [key], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)));
+        let (json, at) = row.ok()?;
+        Some((serde_json::from_str(&json).ok()?, at))
+    }
+
+    pub fn remember<T: Serialize>(&self, key: &str, value: &T) -> Result<()> {
+        self.db().execute(
+            "INSERT OR REPLACE INTO cache (key, at, json) VALUES (?1, ?2, ?3)",
+            params![key, chrono::Utc::now().timestamp(), serde_json::to_string(value)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn cache_keys(&self, prefix: &str) -> Result<Vec<String>> {
+        let db = self.db();
+        let mut q = db.prepare("SELECT key FROM cache WHERE substr(key, 1, length(?1)) = ?1")?;
+        Ok(q.query_map([prefix], |r| r.get(0))?.collect::<Result<_, _>>()?)
+    }
+
+    pub fn forget(&self, key: &str) -> Result<()> {
+        self.db().execute("DELETE FROM cache WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
+    pub fn clear_cache(&self) -> Result<()> {
+        self.db().execute("DELETE FROM cache", [])?;
+        Ok(())
+    }
+
+    // ---- own music ----------------------------------------------------------------------------
+
+    pub fn file_stamps(&self) -> Result<HashMap<String, Stamp>> {
+        let db = self.db();
+        let mut q = db.prepare("SELECT path, modified, size FROM files")?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, Stamp { modified: r.get(1)?, size: r.get(2)? })))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn apply_scan(&self, scan: &Scan) -> Result<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        for path in &scan.gone {
+            tx.execute("DELETE FROM files WHERE path = ?1", [path])?;
+        }
+        for (path, stamp, entry) in &scan.changed {
+            tx.execute(
+                "INSERT OR REPLACE INTO files (path, modified, size, json) VALUES (?1, ?2, ?3, ?4)",
+                params![path, stamp.modified, stamp.size, serde_json::to_string(entry)?],
+            )?;
+        }
+        Ok(tx.commit()?)
+    }
+
+    /// By artist, album, disc and track number.
+    pub fn files(&self) -> Result<Vec<Track>> {
+        let db = self.db();
+        let mut q = db.prepare("SELECT json FROM files")?;
+        let mut all = Vec::new();
+        for json in q.query_map([], |r| r.get::<_, String>(0))? {
+            if let Ok(e) = serde_json::from_str::<Entry>(&json?) {
+                all.push(e);
+            }
+        }
+        all.sort_by_cached_key(|e| {
+            let (artist, album) = (e.artist.to_lowercase(), e.track.album.name.to_lowercase());
+            (artist, album, e.disc, e.number, e.track.name.to_lowercase())
+        });
+        Ok(all.into_iter().map(|e| e.track).collect())
     }
 
     pub fn add_backup(&self, playlist_id: &str, name: &str, reason: &str, uris: &[String]) -> Result<()> {

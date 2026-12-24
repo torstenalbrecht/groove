@@ -5,18 +5,32 @@ use crate::api::{Api, LoginNeeded};
 use crate::auth::{self, OAuth, Token};
 use crate::config::{self, Paths, Settings};
 use crate::engine::{Control, Engine, Playback};
+use crate::files;
 use crate::model::*;
 use crate::plan;
 use crate::soloist::{self, InstallError, Step};
 use crate::store::{Backup, Span, Stats, Store, csv_line};
 use anyhow::{Context, Result, anyhow, bail};
 use eframe::egui::ColorImage;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::sync::{Mutex, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
+
+/// The library is read from Spotify at most this often by itself, in seconds.
+const LIBRARY_AGE: i64 = 24 * 3600;
+const ONLY_SPOTIFY: &str = "Eigene Dateien lassen sich nicht in Spotify-Playlists aufnehmen";
+
+/// Stored copy of a playlist; valid as long as Spotify reports the same snapshot.
+#[derive(Serialize, Deserialize)]
+struct Copied {
+    snapshot: String,
+    tracks: Vec<Track>,
+}
 
 pub type Emit = Arc<dyn Fn(Evt) + Send + Sync>;
 
@@ -31,6 +45,8 @@ pub enum Source {
     Liked,
     Playlist(String),
     Album(String),
+    /// Music files on this computer.
+    Files,
 }
 
 /// A playlist as the interface currently shows it; edits are checked against it.
@@ -49,8 +65,18 @@ pub enum Cmd {
         trust: bool,
     },
     Logout,
-    Library,
-    Open(Source),
+    /// `fresh` asks Spotify even if today's copy is still there.
+    Library {
+        fresh: bool,
+    },
+    Open {
+        source: Source,
+        fresh: bool,
+    },
+    /// Looks for new and changed music files.
+    Scan,
+    /// Searches everything that is stored on this computer.
+    Find(String),
     Artist(String),
     Search(String),
     Control(Control),
@@ -82,10 +108,13 @@ pub enum Cmd {
     },
     StopEdit,
     Save {
-        uris: Vec<String>,
+        tracks: Vec<Arc<Track>>,
         saved: bool,
     },
-    CheckSaved(String),
+    Follow {
+        artist: Artist,
+        on: bool,
+    },
     Stats(Span),
     ClearStats,
     ExportStats,
@@ -127,10 +156,17 @@ pub enum Evt {
     /// A playlist or the liked songs were changed (or turned out to be stale).
     Changed(Source),
     Edit(Option<(String, usize, usize)>),
-    Saved {
-        uri: String,
-        saved: bool,
+    /// URIs of all liked songs.
+    Liked(Arc<HashSet<String>>),
+    /// When the library was last read from Spotify (Unix seconds).
+    LibraryAt(i64),
+    /// Hits from this computer.
+    Local {
+        query: String,
+        tracks: Vec<Arc<Track>>,
     },
+    /// Progress of reading music files: done, total.
+    Scanning(Option<(usize, usize)>),
     Playback(Box<Playback>),
     Stats(Box<Stats>),
     Backups(Vec<Backup>),
@@ -182,6 +218,11 @@ struct Shared {
     /// Only the newest page request may still deliver.
     page: AtomicU64,
     covers: Semaphore,
+    scanning: Mutex<()>,
+    /// Guards the stored copy of the liked songs.
+    liking: Mutex<()>,
+    /// Every song known on this computer, for the local search. Rebuilt after changes.
+    index: RwLock<Option<Arc<Vec<Arc<Track>>>>>,
 }
 
 impl Backend {
@@ -207,6 +248,9 @@ impl Backend {
             stop_edit: AtomicBool::new(false),
             page: AtomicU64::new(0),
             covers: Semaphore::new(6),
+            scanning: Mutex::new(()),
+            liking: Mutex::new(()),
+            index: RwLock::new(None),
         });
         let (tx, rx) = mpsc::unbounded_channel();
         tokio::spawn(shared.run(rx));
@@ -230,10 +274,13 @@ impl Shared {
     async fn run(self: Arc<Self>, mut rx: mpsc::UnboundedReceiver<Cmd>) {
         let paths = self.paths.clone();
         tokio::task::spawn_blocking(move || prune_covers(&paths));
+        if !self.settings.read().unwrap().music.is_empty() {
+            self.clone().spawn(|s| async move { s.scan().await });
+        }
         match config::read_json::<Token>(&self.paths.token()) {
             Some(token) if !self.client_id().is_empty() => {
                 self.use_token(token);
-                self.clone().spawn(|s| async move { s.library().await });
+                self.clone().spawn(|s| async move { s.library(false).await });
             }
             _ => (self.emit)(Evt::WebLogin(None)),
         }
@@ -324,7 +371,7 @@ impl Shared {
         self.settings.write().unwrap().client_id = id;
         self.use_token(token);
         log::info!("token received, loading the library");
-        self.library().await
+        self.library(true).await
     }
 
     // ---- Soloist ------------------------------------------------------------------------------
@@ -346,24 +393,175 @@ impl Shared {
 
     // ---- reading ----------------------------------------------------------------------------
 
-    async fn library(&self) -> Result<()> {
+    /// Shows the stored copy at once and asks Spotify only once a day or when `fresh`.
+    async fn library(&self, fresh: bool) -> Result<()> {
         let api = self.api()?;
-        let me = api.me().await.inspect_err(|e| (self.emit)(Evt::LoginFailed(format!("{e:#}"))))?;
-        (self.emit)(Evt::WebLogin(Some(me)));
-        (self.emit)(Evt::Playlists(api.playlists().await?));
+        let me: Option<Named> = self.store.cached("me").map(|c| c.0);
+        let complete = me.is_some() && self.show_library();
+        if complete {
+            (self.emit)(Evt::WebLogin(me.clone()));
+            let at = self.store.cached::<()>("stamp").map_or(0, |c| c.1);
+            (self.emit)(Evt::LibraryAt(at));
+            if !fresh && chrono::Utc::now().timestamp() - at < LIBRARY_AGE {
+                return Ok(());
+            }
+        }
+        let now = api.me().await.inspect_err(|e| {
+            if !complete {
+                (self.emit)(Evt::LoginFailed(format!("{e:#}")));
+            }
+        })?;
+        if me.is_some_and(|old| old.id != now.id) {
+            self.store.clear_cache()?;
+        }
+        self.store.remember("me", &now)?;
+        (self.emit)(Evt::WebLogin(Some(now)));
+        self.refresh_playlists().await?;
         let (albums, artists) = tokio::try_join!(api.saved_albums(), api.followed_artists())?;
+        self.store.remember("albums", &albums)?;
+        self.store.remember("artists", &artists)?;
         (self.emit)(Evt::Albums(albums));
         (self.emit)(Evt::Artists(artists));
+        self.sync_liked(&api).await?;
+        self.store.remember("stamp", &())?;
+        (self.emit)(Evt::LibraryAt(chrono::Utc::now().timestamp()));
+        Ok(())
+    }
+
+    /// False if a part is missing.
+    fn show_library(&self) -> bool {
+        let (Some((playlists, _)), Some((albums, _)), Some((artists, _))) = (
+            self.store.cached::<Vec<Playlist>>("playlists"),
+            self.store.cached::<Vec<Album>>("albums"),
+            self.store.cached::<Vec<Artist>>("artists"),
+        ) else {
+            return false;
+        };
+        (self.emit)(Evt::Playlists(playlists));
+        (self.emit)(Evt::Albums(albums));
+        (self.emit)(Evt::Artists(artists));
+        if let Some((liked, _)) = self.store.cached::<Vec<Track>>("liked") {
+            self.tell_liked(&liked);
+        }
+        true
+    }
+
+    fn tell_liked(&self, liked: &[Track]) {
+        (self.emit)(Evt::Liked(Arc::new(liked.iter().map(|t| t.uri.clone()).collect())));
+    }
+
+    fn keep(&self, key: &str, tracks: &impl Serialize) -> Result<()> {
+        *self.index.write().unwrap() = None;
+        self.store.remember(key, tracks)
+    }
+
+    /// One request if nothing changed, all pages otherwise.
+    async fn sync_liked(&self, api: &Api) -> Result<()> {
+        let _guard = self.liking.lock().await;
+        let old = self.store.cached::<Vec<Track>>("liked").map(|c| c.0);
+        let (total, head) = api.liked_head().await?;
+        let same =
+            old.as_ref().is_some_and(|old| old.len() == total && head.iter().zip(old).all(|(a, b)| a.uri == b.uri));
+        if !same {
+            let mut all = Vec::new();
+            api.liked(|p| all.extend(p)).await?;
+            self.keep("liked", &all)?;
+            self.tell_liked(&all);
+            (self.emit)(Evt::Changed(Source::Liked));
+        }
+        Ok(())
+    }
+
+    async fn like(&self, tracks: Vec<Arc<Track>>, saved: bool) -> Result<()> {
+        let tracks: Vec<_> = tracks.into_iter().filter(|t| t.kind == Kind::Track).collect();
+        if tracks.is_empty() {
+            bail!("Die Lieblingssongs liegen bei Spotify und können keine eigenen Dateien aufnehmen");
+        }
+        let _guard = self.liking.lock().await;
+        let uris: Vec<String> = tracks.iter().map(|t| t.uri.clone()).collect();
+        self.api()?.set_saved(&uris, saved).await?;
+        // Repeat the change in the stored copy instead of reading everything again.
+        if let Some((mut liked, _)) = self.store.cached::<Vec<Track>>("liked") {
+            liked.retain(|t| !uris.contains(&t.uri));
+            if saved {
+                let at = Some(chrono::Utc::now().to_rfc3339());
+                let new = tracks.iter().map(|t| Track { added_at: at.clone(), ..(**t).clone() });
+                liked.splice(0..0, new);
+            }
+            self.keep("liked", &liked)?;
+            self.tell_liked(&liked);
+        }
+        (self.emit)(Evt::Changed(Source::Liked));
+        Ok(())
+    }
+
+    /// All known songs that contain every word, without asking Spotify.
+    fn find(&self, query: &str) -> Result<Vec<Arc<Track>>> {
+        let words: Vec<String> = query.to_lowercase().split_whitespace().map(str::to_owned).collect();
+        if words.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ready = self.index.read().unwrap().clone();
+        let index = match ready {
+            Some(i) => i,
+            None => {
+                let mut all = self.store.files()?;
+                all.extend(self.store.cached::<Vec<Track>>("liked").map(|c| c.0).unwrap_or_default());
+                for key in self.store.cache_keys("items:")? {
+                    all.extend(self.store.cached::<Copied>(&key).map(|c| c.0.tracks).unwrap_or_default());
+                }
+                let mut seen = HashSet::new();
+                all.retain(|t| t.playable() && seen.insert(t.uri.clone()));
+                let all = Arc::new(all.into_iter().map(Arc::new).collect::<Vec<_>>());
+                *self.index.write().unwrap() = Some(all.clone());
+                all
+            }
+        };
+        let hit = |t: &&Arc<Track>| {
+            let hay = format!("{} {} {}", t.name, t.artist_line(), t.album.name).to_lowercase();
+            words.iter().all(|w| hay.contains(w))
+        };
+        Ok(index.iter().filter(hit).take(300).cloned().collect())
+    }
+
+    async fn scan(&self) -> Result<()> {
+        let _guard = self.scanning.lock().await;
+        let folders = self.settings.read().unwrap().music.clone();
+        let known = self.store.file_stamps()?;
+        let emit = self.emit.clone();
+        let mut told = std::time::Instant::now();
+        let scan = tokio::task::spawn_blocking(move || {
+            files::scan(&folders, &known, |done, total| {
+                if told.elapsed() > Duration::from_millis(150) {
+                    told = std::time::Instant::now();
+                    emit(Evt::Scanning(Some((done, total))));
+                }
+            })
+        })
+        .await?;
+        let changed = !scan.changed.is_empty() || !scan.gone.is_empty();
+        self.store.apply_scan(&scan)?;
+        *self.index.write().unwrap() = None;
+        (self.emit)(Evt::Scanning(None));
+        if changed {
+            (self.emit)(Evt::Changed(Source::Files));
+        }
         Ok(())
     }
 
     async fn handle(self: Arc<Self>, cmd: Cmd) -> Result<()> {
         match cmd {
-            Cmd::Library => self.library().await,
+            Cmd::Library { fresh } => self.library(fresh).await,
+            Cmd::Scan => self.scan().await,
+            Cmd::Find(query) => {
+                let tracks = self.find(&query)?;
+                (self.emit)(Evt::Local { query, tracks });
+                Ok(())
+            }
             Cmd::InstallSoloist { trust } => self.install_soloist(trust).await,
-            Cmd::Open(source) => {
+            Cmd::Open { source, fresh } => {
                 let ticket = self.page.fetch_add(1, Ordering::Relaxed) + 1;
-                self.page_result(ticket, self.open(source, ticket).await)
+                self.page_result(ticket, self.open(source, fresh, ticket).await)
             }
             Cmd::Artist(id) => {
                 let ticket = self.page.fetch_add(1, Ordering::Relaxed) + 1;
@@ -390,6 +588,9 @@ impl Shared {
             }
             Cmd::Create { name, tracks } => {
                 let uris = addable(&tracks);
+                if uris.is_empty() && !tracks.is_empty() {
+                    bail!(ONLY_SPOTIFY);
+                }
                 self.create(&name, &uris).await?;
                 self.notice(Tone::Good, format!("„{name}“ angelegt"));
                 Ok(())
@@ -410,17 +611,17 @@ impl Shared {
                 self.notice(Tone::Good, format!("„{name}“ aus der Bibliothek entfernt"));
                 self.refresh_playlists().await
             }
-            Cmd::Save { uris, saved } => {
-                self.api()?.set_saved(&uris, saved).await?;
-                for uri in uris {
-                    (self.emit)(Evt::Saved { uri, saved });
+            Cmd::Save { tracks, saved } => self.like(tracks, saved).await,
+            Cmd::Follow { artist, on } => {
+                self.api()?.set_saved(&[format!("spotify:artist:{}", artist.id)], on).await?;
+                let mut all = self.store.cached::<Vec<Artist>>("artists").map(|c| c.0).unwrap_or_default();
+                all.retain(|a| a.id != artist.id);
+                if on {
+                    all.push(artist);
+                    all.sort_by_key(|a| a.name.to_lowercase());
                 }
-                (self.emit)(Evt::Changed(Source::Liked));
-                Ok(())
-            }
-            Cmd::CheckSaved(uri) => {
-                let saved = self.api()?.is_saved(&uri).await?;
-                (self.emit)(Evt::Saved { uri, saved });
+                self.store.remember("artists", &all)?;
+                (self.emit)(Evt::Artists(all));
                 Ok(())
             }
             Cmd::Stats(span) => {
@@ -474,13 +675,16 @@ impl Shared {
             }
             Cmd::Settings(new) => {
                 config::write_json(&self.paths.settings(), &new)?;
-                *self.settings.write().unwrap() = new.clone();
+                let old = std::mem::replace(&mut *self.settings.write().unwrap(), new.clone());
+                let folders = old.music != new.music;
                 let _ = self.engine.send(Control::Settings(new));
-                Ok(())
+                if folders { self.scan().await } else { Ok(()) }
             }
             Cmd::Logout => {
                 *self.api.write().unwrap() = None;
                 let _ = std::fs::remove_file(self.paths.token());
+                self.store.clear_cache()?;
+                *self.index.write().unwrap() = None;
                 let _ = self.engine.send(Control::Logout);
                 (self.emit)(Evt::WebLogin(None));
                 Ok(())
@@ -507,10 +711,8 @@ impl Shared {
         r
     }
 
-    async fn open(&self, source: Source, ticket: u64) -> Result<()> {
-        let api = self.api()?;
+    async fn open(&self, source: Source, fresh: bool, ticket: u64) -> Result<()> {
         let mut first = true;
-        let mut snapshot = String::new();
         let mut page = |tracks: Vec<Track>, snapshot: &str, done| {
             let tracks = tracks.into_iter().map(Arc::new).collect();
             let evt = Evt::Tracks { source: source.clone(), first, done, snapshot: snapshot.to_owned(), tracks };
@@ -518,23 +720,82 @@ impl Shared {
             self.deliver(ticket, evt);
         };
         match &source {
-            Source::Liked => api.liked(|t| page(t, "", false)).await?,
+            Source::Files => page(self.store.files()?, "", true),
+            Source::Liked => {
+                let stored = || self.store.cached::<Vec<Track>>("liked").filter(|_| !fresh);
+                if let Some((liked, _)) = stored() {
+                    page(liked, "", true);
+                    return Ok(());
+                }
+                let _guard = self.liking.lock().await;
+                // The first synchronisation may have finished while this waited.
+                if let Some((liked, _)) = stored() {
+                    page(liked, "", true);
+                    return Ok(());
+                }
+                let mut all = Vec::new();
+                self.api()?
+                    .liked(|t| {
+                        all.extend(t.iter().cloned());
+                        page(t, "", false);
+                    })
+                    .await?;
+                self.keep("liked", &all)?;
+                self.tell_liked(&all);
+                page(Vec::new(), "", true);
+            }
             Source::Playlist(id) => {
-                snapshot = api.snapshot(id).await?;
-                api.playlist_items(id, |t| page(t, &snapshot, false)).await?;
+                let key = format!("items:{id}");
+                let listed = self.store.cached::<Vec<Playlist>>("playlists").map(|c| c.0).unwrap_or_default();
+                let listed = listed.into_iter().find(|p| p.id == *id);
+                if let (false, Some(l), Some((copy, _))) = (fresh, &listed, self.store.cached::<Copied>(&key))
+                    && !l.snapshot.is_empty()
+                    && l.snapshot == copy.snapshot
+                {
+                    page(copy.tracks, &copy.snapshot, true);
+                    return Ok(());
+                }
+                let api = self.api()?;
+                let snapshot = api.snapshot(id).await?;
+                let mut tracks = Vec::new();
+                api.playlist_items(id, |t| {
+                    tracks.extend(t.iter().cloned());
+                    page(t, &snapshot, false);
+                })
+                .await?;
+                page(Vec::new(), &snapshot, true);
+                if listed.is_some() {
+                    self.keep(&key, &Copied { snapshot, tracks })?;
+                }
             }
             Source::Album(id) => {
-                let (album, tracks) = api.album(id).await?;
+                // Albums do not change, so one request is enough for good.
+                let key = format!("album:{id}");
+                let (album, tracks) = match self.store.cached::<(Album, Vec<Track>)>(&key).filter(|_| !fresh) {
+                    Some((copy, _)) => copy,
+                    None => {
+                        let new = self.api()?.album(id).await?;
+                        self.store.remember(&key, &new)?;
+                        new
+                    }
+                };
                 self.deliver(ticket, Evt::AlbumInfo(album));
-                page(tracks, "", false);
+                page(tracks, "", true);
             }
         }
-        page(Vec::new(), &snapshot, true);
         Ok(())
     }
 
     async fn refresh_playlists(&self) -> Result<()> {
-        (self.emit)(Evt::Playlists(self.api()?.playlists().await?));
+        let all = self.api()?.playlists().await?;
+        self.store.remember("playlists", &all)?;
+        for key in self.store.cache_keys("items:")? {
+            if !all.iter().any(|p| key.strip_prefix("items:") == Some(&p.id)) {
+                self.store.forget(&key)?;
+                *self.index.write().unwrap() = None;
+            }
+        }
+        (self.emit)(Evt::Playlists(all));
         Ok(())
     }
 
@@ -607,6 +868,9 @@ impl Shared {
     async fn add(&self, id: String, name: String, tracks: Vec<Arc<Track>>, skip_present: bool) -> Result<()> {
         let api = self.api()?;
         let mut uris = addable(&tracks);
+        if uris.is_empty() {
+            bail!(ONLY_SPOTIFY);
+        }
         let wanted = uris.len();
         if skip_present {
             let mut present = std::collections::HashSet::new();
@@ -661,6 +925,9 @@ impl Shared {
 
     async fn cover(&self, url: &str) -> Result<ColorImage> {
         let _slot = self.covers.acquire().await?;
+        if let Some(path) = files::path_of(url) {
+            return tokio::task::spawn_blocking(move || thumbnail(&files::cover(&path)?)).await?;
+        }
         let name: String = Sha256::digest(url).iter().take(16).map(|b| format!("{b:02x}")).collect();
         let file = self.paths.covers().join(name);
         let raw = match tokio::fs::read(&file).await {
@@ -672,12 +939,13 @@ impl Shared {
                 raw
             }
         };
-        tokio::task::spawn_blocking(move || {
-            let img = image::load_from_memory(&raw)?.thumbnail(320, 320).into_rgba8();
-            Ok(ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], &img))
-        })
-        .await?
+        tokio::task::spawn_blocking(move || thumbnail(&raw)).await?
     }
+}
+
+fn thumbnail(raw: &[u8]) -> Result<ColorImage> {
+    let img = image::load_from_memory(raw)?.thumbnail(320, 320).into_rgba8();
+    Ok(ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], &img))
 }
 
 fn open_browser(url: &str) -> Result<()> {

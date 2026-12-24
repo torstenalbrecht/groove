@@ -19,13 +19,16 @@ struct Rig {
 }
 
 async fn rig(token_age: i64) -> Rig {
-    let dir = tempfile::tempdir().unwrap();
+    rig_in(tempfile::tempdir().unwrap(), token_age, Vec::new()).await
+}
+
+async fn rig_in(dir: tempfile::TempDir, token_age: i64, music: Vec<std::path::PathBuf>) -> Rig {
     let paths = Paths::under(dir.path());
     paths.create().unwrap();
     let (base, world) = fake::serve(World::demo()).await;
     let expires_at = chrono::Utc::now().timestamp() + 3600 - token_age;
     write_json(&paths.token(), &Token { access: "demo".into(), refresh: "r".into(), expires_at }).unwrap();
-    let settings = Settings { client_id: "0".repeat(32), ..Default::default() };
+    let settings = Settings { client_id: "0".repeat(32), music, ..Default::default() };
     let (tx, rx) = mpsc::unbounded_channel();
     let ends =
         Endpoints { api: format!("{base}/v1"), accounts: base, soloist: None, silent: true, browser: fake::browser };
@@ -47,7 +50,7 @@ impl Rig {
     }
 
     async fn list(&mut self, source: Source) -> (String, Vec<Arc<Track>>) {
-        self.backend.send(Cmd::Open(source));
+        self.backend.send(Cmd::Open { source, fresh: false });
         let mut all = Vec::new();
         self.until(|e| match e {
             Evt::Tracks { first, done, snapshot, tracks, .. } => {
@@ -73,11 +76,26 @@ impl Rig {
     }
 
     async fn changed(&mut self) {
-        self.until(|e| matches!(e, Evt::Changed(_)).then_some(())).await
+        self.until(|e| matches!(e, Evt::Changed(Source::Playlist(_))).then_some(())).await
     }
 
     async fn playback(&mut self, f: impl Fn(&Playback) -> bool) -> Playback {
         self.until(|e| if let Evt::Playback(p) = e { f(&p).then_some(*p) } else { None }).await
+    }
+
+    async fn library(&mut self) {
+        self.until(|e| matches!(e, Evt::LibraryAt(_)).then_some(())).await
+    }
+
+    /// Requests since the last call.
+    fn calls(&self) -> Vec<String> {
+        std::mem::take(&mut self.world.lock().unwrap().calls)
+    }
+
+    async fn find(&mut self, q: &str) -> Vec<String> {
+        self.backend.send(Cmd::Find(q.into()));
+        let hits = self.until(|e| if let Evt::Local { tracks, .. } = e { Some(tracks) } else { None }).await;
+        hits.iter().map(|t| t.name.clone()).collect()
     }
 
     fn items(&self, id: &str) -> Vec<(String, String)> {
@@ -169,7 +187,7 @@ async fn adds_without_repeating_and_restores_backups() {
 #[tokio::test]
 async fn waits_out_throttling_but_never_adds_twice() {
     let mut r = rig(0).await;
-    r.until(|e| matches!(e, Evt::Artists(_)).then_some(())).await;
+    r.until(|e| matches!(e, Evt::LibraryAt(_)).then_some(())).await;
     r.world.lock().unwrap().faults.push_back((429, Some(1)));
     assert_eq!(r.list(Source::Liked).await.1.len(), 24);
 
@@ -184,7 +202,7 @@ async fn waits_out_throttling_but_never_adds_twice() {
 #[tokio::test]
 async fn long_throttling_is_reported_not_waited_for() {
     let mut r = rig(0).await;
-    r.until(|e| matches!(e, Evt::Artists(_)).then_some(())).await;
+    r.until(|e| matches!(e, Evt::LibraryAt(_)).then_some(())).await;
     r.world.lock().unwrap().faults.push_back((429, Some(40_000)));
     r.backend.send(Cmd::Search("x".into()));
     let e = r.until(|e| if let Evt::LoadFailed(e) = e { Some(e) } else { None }).await;
@@ -194,7 +212,7 @@ async fn long_throttling_is_reported_not_waited_for() {
 #[tokio::test]
 async fn searches_music_only() {
     let mut r = rig(0).await;
-    r.until(|e| matches!(e, Evt::Artists(_)).then_some(())).await;
+    r.until(|e| matches!(e, Evt::LibraryAt(_)).then_some(())).await;
     r.backend.send(Cmd::Search("nebelkrähe".into()));
     let f = r.until(|e| if let Evt::Found(f) = e { Some(f) } else { None }).await;
     assert_eq!((f.tracks.len(), f.albums.len(), f.artists.len()), (10, 2, 1));
@@ -231,7 +249,7 @@ async fn plays_through_the_queue_and_records_history() {
 #[tokio::test]
 async fn logs_in_through_the_browser() {
     let mut r = rig(0).await;
-    r.until(|e| matches!(e, Evt::Artists(_)).then_some(())).await;
+    r.until(|e| matches!(e, Evt::LibraryAt(_)).then_some(())).await;
     r.backend.send(Cmd::Logout);
     r.until(|e| matches!(e, Evt::WebLogin(None)).then_some(())).await;
     r.backend.send(Cmd::LoginWeb("0123456789abcdef0123456789abcdef".into()));
@@ -239,11 +257,109 @@ async fn logs_in_through_the_browser() {
     assert_eq!(me.id, "toni");
 
     // Logged in, but Spotify refuses the account: the reason must reach the user.
-    r.until(|e| matches!(e, Evt::Artists(_)).then_some(())).await;
+    r.until(|e| matches!(e, Evt::LibraryAt(_)).then_some(())).await;
     r.world.lock().unwrap().faults.push_back((403, None));
     r.backend.send(Cmd::LoginWeb("0123456789abcdef0123456789abcdef".into()));
     let why = r.until(|e| if let Evt::LoginFailed(w) = e { Some(w) } else { None }).await;
     assert!(why.contains("User Management") && why.contains("may not be registered"), "{why}");
+}
+
+#[tokio::test]
+async fn a_second_start_asks_spotify_nothing() {
+    let mut r = rig(0).await;
+    r.library().await;
+    r.list(Source::Playlist("p1".into())).await;
+    r.list(Source::Album("al01".into())).await;
+    assert!(!r.calls().is_empty());
+
+    let mut r = rig_in(r._dir, 0, Vec::new()).await;
+    let lists = r.until(|e| if let Evt::Playlists(p) = e { Some(p) } else { None }).await;
+    assert_eq!(lists.len(), 5);
+    r.library().await;
+    assert_eq!(r.list(Source::Liked).await.1.len(), 24);
+    assert_eq!(r.list(Source::Playlist("p1".into())).await.1.len(), 20);
+    assert_eq!(r.list(Source::Album("al01".into())).await.1.len(), 5);
+    assert_eq!(r.calls(), Vec::<String>::new());
+
+    // Somebody changes the playlist elsewhere; asking again brings the news.
+    {
+        let mut w = r.world.lock().unwrap();
+        w.playlists[0].items.remove(0);
+        w.playlists[0].version += 1;
+    }
+    r.backend.send(Cmd::Library { fresh: true });
+    r.library().await; // the stored copy
+    r.library().await; // the new one
+    assert_eq!(r.list(Source::Playlist("p1".into())).await.1.len(), 19);
+    let calls = r.calls();
+    // Unchanged liked songs cost a single request.
+    assert_eq!(calls.iter().filter(|c| c.contains("/me/tracks")).count(), 1, "{calls:?}");
+}
+
+#[tokio::test]
+async fn typing_and_hearts_stay_on_this_computer() {
+    let mut r = rig(0).await;
+    r.library().await;
+    r.shown("p2").await;
+    r.calls();
+    // Titles and albums count.
+    assert_eq!(r.find("KALTES").await, ["Kaltes Licht", "Treibeis", "Seenebel"]);
+    assert_eq!(r.find("nebelkrähe treib").await, ["Treibeis"]);
+    assert!(r.find("   ").await.is_empty());
+    let (_, liked) = r.list(Source::Liked).await;
+    r.backend.send(Cmd::Control(Control::Play { tracks: liked.clone(), start: Some(0) }));
+    r.playback(|p| p.playing).await;
+    assert_eq!(r.calls(), Vec::<String>::new());
+
+    // Taking a heart away is one request; the list follows without reading it again.
+    r.backend.send(Cmd::Save { tracks: vec![liked[0].clone()], saved: false });
+    let left = r.until(|e| if let Evt::Liked(l) = e { Some(l) } else { None }).await;
+    assert!(left.len() == 23 && !left.contains(&liked[0].uri));
+    r.backend.send(Cmd::Save { tracks: vec![liked[0].clone()], saved: true });
+    r.until(|e| if let Evt::Liked(l) = e { Some(l) } else { None }).await;
+    assert_eq!(r.list(Source::Liked).await.1[0].uri, liked[0].uri);
+    assert_eq!(r.calls(), ["DELETE /me/library", "PUT /me/library"]);
+}
+
+fn some_music(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let music = dir.join("music");
+    fake::make_song(&music, 2, "Zwei", "Wir", "Probe", 1.2).unwrap();
+    fake::make_song(&music, 1, "Eins", "Wir", "Probe", 1.2).unwrap();
+    vec![music]
+}
+
+#[tokio::test]
+async fn own_files_and_spotify_share_the_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let music = some_music(dir.path());
+    let mut r = rig_in(dir, 0, music).await;
+    r.until(|e| matches!(e, Evt::Changed(Source::Files)).then_some(())).await;
+    r.library().await;
+    let (_, files) = r.list(Source::Files).await;
+    assert_eq!(files.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Eins", "Zwei"]);
+    assert_eq!(r.find("probe eins").await, ["Eins"]);
+    r.calls();
+
+    let stream =
+        Arc::new(Track { uri: "spotify:track:x".into(), name: "x".into(), duration_ms: 1200, ..Default::default() });
+    let tracks = vec![files[0].clone(), stream.clone(), files[1].clone()];
+    r.backend.send(Cmd::Control(Control::Play { tracks, start: Some(0) }));
+    for name in ["Eins", "x", "Zwei"] {
+        r.playback(|p| p.playing && p.track.as_ref().unwrap().name == name).await;
+    }
+    r.playback(|p| !p.playing && !p.loading).await;
+    assert_eq!(r.calls(), Vec::<String>::new());
+
+    r.backend.send(Cmd::Stats(Span::Week));
+    let s = r.until(|e| if let Evt::Stats(s) = e { Some(s) } else { None }).await;
+    assert_eq!((s.plays, s.songs), (3, 3));
+
+    // Files stay out of Spotify's lists.
+    r.backend.send(Cmd::Add { id: "p5".into(), name: "N".into(), tracks: files.clone(), skip_present: false });
+    assert!(r.notice().await.1.contains("Eigene Dateien"));
+    r.backend.send(Cmd::Save { tracks: files, saved: true });
+    assert!(r.notice().await.1.contains("keine eigenen Dateien"));
+    assert!(!r.calls().iter().any(|c| c.starts_with("POST") || c.starts_with("PUT")));
 }
 
 // ---- with a process and a WebSocket in place of the clock ----------------------------------------
@@ -424,5 +540,43 @@ mod player {
         r.plays("b").await;
         let versions = std::fs::read_dir(r._dir.path().join("data/soloist-app")).unwrap().count();
         assert_eq!(versions, 1);
+    }
+
+    #[tokio::test]
+    async fn own_files_need_neither_login_nor_soloist() {
+        let (mut r, _deck) = bare(&days_ago(1), None).await;
+        r.step(|s| *s == Step::Missing).await;
+        let music = some_music(r._dir.path());
+        r.backend.send(Cmd::Settings(Settings { music, ..Default::default() }));
+        r.until(|e| matches!(e, Evt::Changed(Source::Files)).then_some(())).await;
+        let (_, files) = r.list(Source::Files).await;
+        assert_eq!(files.len(), 2);
+        assert!(r.calls().is_empty());
+        r.backend.quit().await;
+    }
+
+    /// The real file player needs a sound card, which the test machine may lack. Either way,
+    /// Soloist has to fall silent when a file takes over, and has to be heard again afterwards.
+    #[tokio::test]
+    async fn files_take_over_from_soloist_and_give_back() {
+        let (mut r, deck) = ready().await;
+        let dir = r._dir.path().join("m");
+        let path = fake::make_song(&dir, 1, "Datei", "Wir", "Probe", 30.0).unwrap();
+        let uri = url::Url::from_file_path(path).unwrap().to_string();
+        let file = Arc::new(Track {
+            uri,
+            name: "Datei".into(),
+            duration_ms: 30_000,
+            kind: crate::model::Kind::File,
+            ..Default::default()
+        });
+        r.control(Control::Play { tracks: vec![song("b", 60_000), file, song("c", 60_000)], start: Some(0) });
+        r.plays("b").await;
+        r.control(Control::Next);
+        r.playback(|p| p.track.as_ref().is_some_and(|t| t.name == "Datei")).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(deck.lock().unwrap().commands.iter().filter(|c| *c == "pause").count(), 1);
+        r.control(Control::Play { tracks: abc(), start: Some(2) });
+        r.plays("c").await;
     }
 }

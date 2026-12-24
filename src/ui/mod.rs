@@ -13,7 +13,7 @@ use crate::soloist::Step;
 use crate::store::{Backup, Span, Stats};
 use eframe::egui::{self, Align, Frame, Key, Layout, Margin, Modifiers, Panel, Rect, Sense, Stroke, Ui, pos2, vec2};
 use list::{Ask, Dragged, SongList, Target};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 use theme::{IconButton, icon};
@@ -28,6 +28,12 @@ pub enum Page {
     Stats,
     Backups,
     Settings,
+}
+
+impl Page {
+    fn needs_spotify(&self) -> bool {
+        !matches!(self, Page::Songs(Source::Files) | Page::Stats | Page::Settings)
+    }
 }
 
 enum Dialog {
@@ -75,7 +81,6 @@ pub struct App {
 
     query: String,
     asked: String,
-    typed_at: Option<Instant>,
     focus_search: bool,
     found: Option<Box<SearchResult>>,
 
@@ -85,7 +90,10 @@ pub struct App {
     scrub: Option<u32>,
     jumped_to: Option<(u32, Instant)>,
     queue_open: bool,
-    saved: HashMap<String, bool>,
+    liked: std::sync::Arc<HashSet<String>>,
+    /// When the library was last read from Spotify.
+    library_at: Option<i64>,
+    scanning: Option<(usize, usize)>,
 
     stats: Option<Box<Stats>>,
     span: Span,
@@ -140,14 +148,15 @@ impl App {
             library_filter: String::new(),
             query: String::new(),
             asked: String::new(),
-            typed_at: None,
             focus_search: false,
             found: None,
             play: Playback::default(),
             scrub: None,
             jumped_to: None,
             queue_open: false,
-            saved: HashMap::new(),
+            liked: Default::default(),
+            library_at: None,
+            scanning: None,
             stats: None,
             span: Span::Month,
             backups: None,
@@ -215,7 +224,7 @@ impl App {
         self.library_filter.clear();
         self.loading = false;
         match self.page.clone() {
-            Page::Songs(source) => self.open(source),
+            Page::Songs(source) => self.open(source, false),
             Page::Artist(id, _) => {
                 self.loading = true;
                 self.backend.send(Cmd::Artist(id));
@@ -224,6 +233,8 @@ impl App {
                 self.focus_search = true;
                 if let Some(f) = &self.found {
                     self.list.set(f.tracks.iter().cloned().map(Into::into).collect());
+                } else {
+                    self.backend.send(Cmd::Find(self.query.clone()));
                 }
             }
             Page::Stats => self.backend.send(Cmd::Stats(self.span)),
@@ -232,12 +243,53 @@ impl App {
         }
     }
 
-    fn open(&mut self, source: Source) {
+    fn open(&mut self, source: Source, fresh: bool) {
         self.loading = true;
         self.problem = None;
         self.list.movable = false;
         self.list.removable = false;
-        self.backend.send(Cmd::Open(source));
+        self.backend.send(Cmd::Open { source, fresh });
+    }
+
+    /// Asks Spotify again, or looks through the music folders again.
+    fn reload(&mut self) {
+        match self.page.clone() {
+            Page::Songs(Source::Files) => self.backend.send(Cmd::Scan),
+            Page::Songs(source) => self.open(source, true),
+            _ if self.web_ready == Some(true) => self.backend.send(Cmd::Library { fresh: true }),
+            _ => {}
+        }
+    }
+
+    /// Without a login only the own music, the statistics and the settings are left.
+    fn leave_spotify(&mut self) {
+        if self.page.needs_spotify() {
+            let files = !self.settings.music.is_empty();
+            self.page = if files { Page::Songs(Source::Files) } else { Page::Settings };
+            self.enter();
+        }
+    }
+
+    fn add_music(&mut self, folders: impl IntoIterator<Item = std::path::PathBuf>) {
+        for f in folders.into_iter().filter(|f| f.is_dir()) {
+            // A folder inside another one would add nothing.
+            if !self.settings.music.iter().any(|m| f.starts_with(m)) {
+                self.settings.music.retain(|m| !m.starts_with(&f));
+                self.settings.music.push(f);
+            }
+        }
+        self.backend.send(Cmd::Settings(self.settings.clone()));
+    }
+
+    fn pick_music(&mut self) {
+        let start = directories::UserDirs::new().and_then(|d| d.audio_dir().map(ToOwned::to_owned));
+        let mut dialog = rfd::FileDialog::new().set_title("Ordner mit Musik auswählen");
+        if let Some(s) = start {
+            dialog = dialog.set_directory(s);
+        }
+        if let Some(folders) = dialog.pick_folders() {
+            self.add_music(folders);
+        }
     }
 
     fn open_album(&mut self, id: &str) {
@@ -271,12 +323,13 @@ impl App {
                         if self.page == Page::Settings {
                             self.page = Page::Songs(Source::Liked);
                         }
-                        self.enter();
+                        if self.page.needs_spotify() {
+                            self.enter();
+                        }
                     }
                 } else {
-                    self.page = Page::Settings;
                     self.past.clear();
-                    self.loading = false;
+                    self.leave_spotify();
                 }
             }
             Evt::Player(step) => self.player = Some(step),
@@ -295,7 +348,7 @@ impl App {
                 self.login_problem = Some(why);
                 if self.web_ready != Some(true) {
                     self.web_ready = Some(false);
-                    self.page = Page::Settings;
+                    self.leave_spotify();
                 }
             }
             Evt::Playlists(p) => {
@@ -345,6 +398,8 @@ impl App {
                 self.incoming = None;
                 self.problem = Some(e);
             }
+            // The search text may have changed since.
+            Evt::Found(f) if f.query != self.asked => {}
             Evt::Found(f) => {
                 self.look_for_scripts(ctx, f.tracks.iter().map(|t| t.name.as_str()));
                 self.loading = false;
@@ -356,20 +411,26 @@ impl App {
             }
             Evt::Changed(source) => {
                 if self.page == Page::Songs(source.clone()) {
-                    self.open(source);
+                    // Groove's own copy of the other lists is already up to date.
+                    let fresh = matches!(source, Source::Playlist(_));
+                    self.open(source, fresh);
                 }
             }
             Evt::Edit(e) => self.edit = e,
-            Evt::Saved { uri, saved } => {
-                self.saved.insert(uri, saved);
+            Evt::Liked(uris) => self.liked = uris,
+            Evt::LibraryAt(at) => self.library_at = Some(at),
+            Evt::Scanning(s) => self.scanning = s,
+            Evt::Local { query, tracks } => {
+                if self.page == Page::Search && self.found.is_none() && query == self.query {
+                    let texts: Vec<_> = tracks.iter().map(|t| t.name.clone()).collect();
+                    self.look_for_scripts(ctx, texts.iter().map(String::as_str));
+                    self.list.set(tracks);
+                }
             }
             Evt::Playback(p) => {
                 let uri = |p: &Playback| p.track.as_ref().map(|t| t.uri.clone());
                 if uri(&p) != uri(&self.play) {
                     self.jumped_to = None;
-                    if let Some(u) = uri(&p) {
-                        self.backend.send(Cmd::CheckSaved(u));
-                    }
                 }
                 self.play = *p;
                 let title = match &self.play.track {
@@ -438,8 +499,7 @@ impl App {
                     self.dialog = Some(Dialog::NewPlaylist { name: String::new(), with_songs: true });
                 }
                 Ask::Like => {
-                    let uris = self.list.picked().iter().filter(|t| t.playable()).map(|t| t.uri.clone()).collect();
-                    self.backend.send(Cmd::Save { uris, saved: true });
+                    self.backend.send(Cmd::Save { tracks: self.list.picked(), saved: true });
                 }
                 Ask::OpenAlbum(id) => self.open_album(&id),
                 Ask::OpenArtist(id, name) => self.go(Page::Artist(id, name)),
@@ -473,8 +533,7 @@ impl App {
             self.backend.send(Cmd::Remove { list, rows });
             self.lock_list();
         } else if self.page == Page::Songs(Source::Liked) {
-            let uris = self.list.picked().iter().map(|t| t.uri.clone()).collect();
-            self.backend.send(Cmd::Save { uris, saved: false });
+            self.backend.send(Cmd::Save { tracks: self.list.picked(), saved: false });
             self.lock_list();
         }
     }
@@ -513,9 +572,8 @@ impl App {
             self.go(Page::Search);
             self.focus_search = true;
         }
-        if ready && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::R)) {
-            self.backend.send(Cmd::Library);
-            self.enter();
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::R)) {
+            self.reload();
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::OpenBracket)) {
             self.back();
@@ -559,20 +617,24 @@ impl App {
             });
         });
         ui.add_space(8.0);
-        if !ready {
-            return;
-        }
         ui.spacing_mut().item_spacing.y = 1.0;
         for (i, name, page) in [
             (icon::SEARCH, "Suche", Page::Search),
             (icon::HEART, "Lieblingssongs", Page::Songs(Source::Liked)),
             (icon::RECORD, "Alben", Page::Albums),
             (icon::ARTIST, "Künstler", Page::Artists),
+            (icon::PLAYLIST, "Eigene Musik", Page::Songs(Source::Files)),
             (icon::CHART, "Hörstatistik", Page::Stats),
         ] {
+            if !ready && page.needs_spotify() {
+                continue;
+            }
             if side_item(ui, Some(i), name, None, self.page == page, false).clicked() {
                 self.go(page);
             }
+        }
+        if !ready {
+            return;
         }
         ui.add_space(12.0);
         ui.horizontal(|ui| {
@@ -776,6 +838,10 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         let p = theme::palette(&ctx);
         self.shortcuts(&ctx);
+        let dropped: Vec<_> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_owned()).collect());
+        if !dropped.is_empty() {
+            self.add_music(dropped);
+        }
         let pane = |fill, x: i8, y: i8| Frame::new().fill(fill).inner_margin(Margin::symmetric(x, y));
         Panel::bottom("player").exact_size(84.0).frame(pane(p.side, 16, 8)).show(ui, |ui| self.player_bar(ui));
         Panel::left("side")

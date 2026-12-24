@@ -12,13 +12,13 @@ use crate::plan;
 use crate::soloist::{KEY_PAGE, Step};
 use crate::store::{Ranked, Span};
 use eframe::egui::{self, Align, Key, Layout, Modifiers, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 const CARD: f32 = 148.0;
 
 impl App {
     pub(super) fn page(&mut self, ui: &mut Ui) {
-        if self.web_ready.is_none() {
+        if self.web_ready.is_none() && self.page.needs_spotify() {
             ui.centered_and_justified(|ui| ui.spinner());
             return;
         }
@@ -53,6 +53,7 @@ impl App {
                 }
                 (l.name, l.cover)
             }
+            Source::Files => ("Eigene Musik".to_owned(), None),
             Source::Album(_) => {
                 let a = self.album.clone().unwrap_or_default();
                 let artists = a.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
@@ -73,6 +74,11 @@ impl App {
                 self.control(Control::Shuffle(true));
                 self.control(Control::Play { tracks: self.list.shown(), start: None });
             }
+            let files = *source == Source::Files;
+            let text = if files { "Ordner neu durchsehen" } else { "Neu von Spotify laden" };
+            if ui.add_enabled(!self.loading, IconButton::new(icon::RESTORE, text)).clicked() {
+                self.reload();
+            }
             self.more_menu(ui, source, &title, own, listed);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let find = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F));
@@ -87,9 +93,23 @@ impl App {
                 if self.loading {
                     ui.spinner();
                 }
+                if let (true, Some((done, total))) = (files, self.scanning) {
+                    ui.weak(format!("Lese Dateien: {done} von {total}"));
+                }
             });
         });
         let targets = self.targets();
+        if *source == Source::Files && self.settings.music.is_empty() {
+            ui.add_space(24.0);
+            ui.label("Spiel Musik ab, die auf diesem Rechner liegt. Spotify erfährt davon nichts.");
+            ui.weak("MP3, FLAC, M4A (AAC und ALAC), OGG Vorbis, WAV und AIFF. Du kannst einen Ordner auch einfach auf das Fenster ziehen.");
+            ui.add_space(6.0);
+            let b = theme::primary(ui, "Ordner auswählen …");
+            if ui.add(b).clicked() {
+                self.pick_music();
+            }
+            return;
+        }
         self.selection_bar(ui, own, &targets);
         if self.empty_note(
             ui,
@@ -195,7 +215,9 @@ impl App {
                 if ui.button("Einreihen").clicked() {
                     asks.push(Ask::Enqueue);
                 }
-                ui.menu_button("Zu Playlist hinzufügen", |ui| add_menu(ui, targets, &mut asks));
+                if self.page != Page::Songs(Source::Files) {
+                    ui.menu_button("Zu Playlist hinzufügen", |ui| add_menu(ui, targets, &mut asks));
+                }
                 if self.list.removable && self.edit.is_none() && ui.button("Entfernen").clicked() {
                     asks.push(Ask::Remove);
                 }
@@ -209,7 +231,9 @@ impl App {
                     self.dialog = Some(Dialog::Sort { steps, target });
                 }
             } else if !self.list.tracks.is_empty() {
-                ui.weak(if own {
+                ui.weak(if self.page == Page::Songs(Source::Files) {
+                    "Doppelklick spielt. Spotify erfährt davon nichts."
+                } else if own {
                     "Doppelklick spielt. Ziehen verschiebt, auch auf andere Playlists links."
                 } else {
                     "Doppelklick spielt. Ziehen auf eine Playlist links fügt hinzu."
@@ -228,43 +252,47 @@ impl App {
                     .hint_text("Songs, Alben, Künstler, Playlists")
                     .font(theme::regular(18.0))
                     .margin(egui::Margin::symmetric(12, 9))
-                    .desired_width((ui.available_width() - 40.0).min(560.0)),
+                    .desired_width((ui.available_width() - 200.0).min(520.0)),
             );
             if std::mem::take(&mut self.focus_search) {
                 r.request_focus();
             }
             if r.changed() {
-                self.typed_at = Some(Instant::now());
+                // Typing only searches this computer.
+                self.found = None;
+                self.asked.clear();
+                self.loading = false;
+                self.problem = None;
+                self.backend.send(Cmd::Find(self.query.clone()));
+            }
+            let entered = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            let any = !self.query.trim().is_empty();
+            if (ui.add_enabled(any, egui::Button::new("Bei Spotify suchen")).clicked() || entered) && any {
+                self.asked = self.query.trim().to_owned();
+                self.found = None;
+                self.problem = None;
+                self.loading = true;
+                self.backend.send(Cmd::Search(self.asked.clone()));
             }
             if self.loading {
                 ui.spinner();
             }
-            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                self.typed_at = Some(Instant::now() - Duration::from_secs(1));
-            }
         });
-        // Ask once the typing pauses.
-        if let Some(at) = self.typed_at {
-            if at.elapsed() >= Duration::from_millis(400) {
-                self.typed_at = None;
-                let q = self.query.trim().to_owned();
-                if q.is_empty() {
-                    self.found = None;
-                    self.asked.clear();
-                    self.list.set(Vec::new());
-                } else if q != self.asked || self.problem.is_some() {
-                    self.asked = q.clone();
-                    self.problem = None;
-                    self.loading = true;
-                    self.backend.send(Cmd::Search(q));
-                }
-            } else {
-                ui.ctx().request_repaint_after(Duration::from_millis(100));
-            }
-        }
         ui.add_space(8.0);
-        if self.empty_note(ui, self.found.is_none(), "Podcasts und Hörbücher bleiben hier außen vor.") {
-            return;
+        if self.found.is_none() {
+            let nothing = self.list.tracks.is_empty();
+            let hint = if self.query.trim().is_empty() {
+                "Beim Tippen durchsucht Groove nur diesen Rechner: Lieblingssongs, schon geöffnete Playlists und eigene Musik. Erst Enter fragt Spotify."
+            } else {
+                "Auf diesem Rechner nichts gefunden. Enter sucht bei Spotify."
+            };
+            if self.empty_note(ui, nothing, hint) {
+                return;
+            }
+            let n = self.list.tracks.len();
+            ui.weak(format!("{n} Treffer auf diesem Rechner. Enter sucht bei Spotify."));
+            let targets = self.targets();
+            return self.song_table(ui, &targets);
         }
         let Some(f) = self.found.take() else { return };
         if f.tracks.is_empty() && f.albums.is_empty() && f.artists.is_empty() && f.playlists.is_empty() {
@@ -402,13 +430,9 @@ impl App {
         ui.add_space(6.0);
         let follows = self.artists.iter().any(|a| a.id == id);
         if ui.button(if follows { "Nicht mehr folgen" } else { "Folgen" }).clicked() {
-            self.backend.send(Cmd::Save { uris: vec![format!("spotify:artist:{id}")], saved: !follows });
-            if follows {
-                self.artists.retain(|a| a.id != id);
-            } else if let Some((a, _)) = &info {
-                self.artists.push(a.clone());
-                self.artists.sort_by_key(|a| a.name.to_lowercase());
-            }
+            let artist = info.as_ref().map(|i| i.0.clone());
+            let artist = artist.unwrap_or_else(|| Artist { id: id.to_owned(), name: name.to_owned(), cover: None });
+            self.backend.send(Cmd::Follow { artist, on: !follows });
         }
         ui.add_space(10.0);
         if self.empty_note(ui, count == 0, "Keine Alben oder Singles.") {
@@ -540,7 +564,7 @@ impl App {
             ui.set_max_width(620.0);
             ui.label(RichText::new(if web { "Einstellungen" } else { "Groove einrichten" }).font(theme::strong(28.0)));
             if !web {
-                ui.weak("Groove braucht Spotify Premium und richtet zwei Dinge ein: die Bibliothek und die Wiedergabe.");
+                ui.weak("Für Spotify braucht Groove Premium und zwei Dinge: die Bibliothek und die Wiedergabe. Eigene Musik läuft auch ohne.");
             }
             if let Some(why) = self.login_problem.clone() {
                 ui.add_space(12.0);
@@ -550,7 +574,7 @@ impl App {
                     ui.add(egui::Label::new(why).wrap().selectable(true));
                     if !web && ui.button("Noch einmal prüfen").clicked() {
                         self.login_problem = None;
-                        self.backend.send(Cmd::Library);
+                        self.backend.send(Cmd::Library { fresh: true });
                     }
                 });
             }
@@ -558,6 +582,15 @@ impl App {
             if web {
                 let who = self.me.as_ref().map(|m| m.name.clone()).unwrap_or_default();
                 ui.label(format!("Angemeldet als {who}."));
+                if let Some(at) = self.library_at {
+                    let day = chrono::DateTime::from_timestamp(at, 0)
+                        .map(|d| d.with_timezone(&chrono::Local).format("%d.%m., %H:%M Uhr").to_string())
+                        .unwrap_or_default();
+                    ui.weak(format!("Zuletzt von Spotify geladen: {day}. Von selbst fragt Groove höchstens einmal am Tag nach."));
+                    if ui.button("Jetzt neu laden").clicked() {
+                        self.backend.send(Cmd::Library { fresh: true });
+                    }
+                }
             } else {
                 ui.label("Spotify verlangt dafür eine eigene, kostenlose App-Kennung:");
                 ui.horizontal_wrapped(|ui| {
@@ -592,6 +625,8 @@ impl App {
             }
 
             self.player_section(ui, web);
+
+            self.music_section(ui);
 
             ui.add_space(14.0);
             ui.label(RichText::new("Klang").font(theme::strong(16.0)));
@@ -631,6 +666,30 @@ impl App {
 }
 
 impl App {
+    fn music_section(&mut self, ui: &mut Ui) {
+        ui.add_space(14.0);
+        ui.label(RichText::new("Eigene Musik").font(theme::strong(16.0)));
+        let mut drop = None;
+        for (i, folder) in self.settings.music.iter().enumerate() {
+            ui.horizontal(|ui| {
+                if ui.add(IconButton::new(icon::CLOSE, "Ordner nicht mehr verwenden").size(13.0)).clicked() {
+                    drop = Some(i);
+                }
+                ui.add(egui::Label::new(folder.display().to_string()).truncate());
+                if !folder.is_dir() {
+                    ui.weak("gerade nicht erreichbar");
+                }
+            });
+        }
+        if let Some(i) = drop {
+            // Only forgets the folder; the files stay where they are.
+            self.settings.music.remove(i);
+        }
+        if ui.button("Ordner hinzufügen …").clicked() {
+            self.pick_music();
+        }
+    }
+
     fn install_button(&self, ui: &mut Ui, text: &str, main: bool) {
         let clicked = if main { ui.add(theme::primary(ui, text)).clicked() } else { ui.button(text).clicked() };
         if clicked {
@@ -687,7 +746,7 @@ impl App {
                 ui.label("Jetzt noch einmalig verbinden:");
                 ui.label("1. Die Spotify-App öffnen, auf diesem Rechner oder auf dem Handy im selben WLAN.");
                 ui.label("2. Dort bei den Geräten „Groove“ auswählen und kurz einen Song starten.");
-                ui.weak("Danach wird die Spotify-App nicht mehr gebraucht. Taucht „Groove“ nicht auf, prüfe VPN, Firewall und unter macOS die Freigabe für das lokale Netzwerk.");
+                ui.weak("Danach wird die Spotify-App nicht mehr gebraucht. Taucht „Groove“ nicht auf: VPN auf beiden Geräten ausschalten, Docker, Podman und Ähnliches beenden, Firewall und die Freigabe für das lokale Netzwerk prüfen.");
                 if ui.button("Anderen API-Schlüssel eingeben").clicked() {
                     self.player = Some(Step::NeedsKey);
                 }
