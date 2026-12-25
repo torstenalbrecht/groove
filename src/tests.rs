@@ -6,7 +6,7 @@ use crate::config::{Paths, Settings, write_json};
 use crate::engine::{Control, Playback};
 use crate::fake::{self, Shared, World};
 use crate::model::Track;
-use crate::store::Span;
+use crate::stats::Span;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -252,14 +252,14 @@ async fn logs_in_through_the_browser() {
     r.until(|e| matches!(e, Evt::LibraryAt(_)).then_some(())).await;
     r.backend.send(Cmd::Logout);
     r.until(|e| matches!(e, Evt::WebLogin(None)).then_some(())).await;
-    r.backend.send(Cmd::LoginWeb("0123456789abcdef0123456789abcdef".into()));
+    r.backend.send(Cmd::LoginWeb { client_id: "0123456789abcdef0123456789abcdef".into(), recent: false });
     let me = r.until(|e| if let Evt::WebLogin(Some(n)) = e { Some(n) } else { None }).await;
     assert_eq!(me.id, "toni");
 
     // Logged in, but Spotify refuses the account: the reason must reach the user.
     r.until(|e| matches!(e, Evt::LibraryAt(_)).then_some(())).await;
     r.world.lock().unwrap().faults.push_back((403, None));
-    r.backend.send(Cmd::LoginWeb("0123456789abcdef0123456789abcdef".into()));
+    r.backend.send(Cmd::LoginWeb { client_id: "0123456789abcdef0123456789abcdef".into(), recent: false });
     let why = r.until(|e| if let Evt::LoginFailed(w) = e { Some(w) } else { None }).await;
     assert!(why.contains("User Management") && why.contains("may not be registered"), "{why}");
 }
@@ -360,6 +360,33 @@ async fn own_files_and_spotify_share_the_queue() {
     r.backend.send(Cmd::Save { tracks: files, saved: true });
     assert!(r.notice().await.1.contains("keine eigenen Dateien"));
     assert!(!r.calls().iter().any(|c| c.starts_with("POST") || c.starts_with("PUT")));
+}
+
+#[tokio::test]
+async fn counts_other_devices_only_when_asked() {
+    let mut r = rig(0).await;
+    r.library().await;
+    assert!(!r.calls().iter().any(|c| c.contains("recently")));
+    r.backend.send(Cmd::LoginWeb { client_id: "0123456789abcdef0123456789abcdef".into(), recent: true });
+    r.until(|e| matches!(e, Evt::HistoryChanged).then_some(())).await;
+    r.backend.send(Cmd::History(String::new()));
+    let h = r.until(|e| if let Evt::History { rows, .. } = e { Some(rows) } else { None }).await;
+    assert!(h.len() == 3 && h.iter().all(|h| h.foreign));
+}
+
+#[tokio::test]
+async fn imports_a_history_file() {
+    let mut r = rig(0).await;
+    let file = r._dir.path().join("StreamingHistory_music_0.json");
+    let entry = r#"{"endTime":"2025-05-01 12:00","artistName":"X","trackName":"T","msPlayed":61000}"#;
+    std::fs::write(&file, format!("[{entry}]")).unwrap();
+    for text in ["1 Einträge übernommen", "0 Einträge übernommen, 1 waren schon bekannt"] {
+        r.backend.send(Cmd::Import(vec![file.clone()]));
+        assert_eq!(r.notice().await.1, text);
+    }
+    r.backend.send(Cmd::Stats(Span::In(2025)));
+    let s = r.until(|e| if let Evt::Stats(s) = e { Some(s) } else { None }).await;
+    assert_eq!((s.plays, s.top_songs[0].name.as_str()), (1, "T"));
 }
 
 // ---- with a process and a WebSocket in place of the clock ----------------------------------------

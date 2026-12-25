@@ -6,15 +6,18 @@ use crate::auth::{self, OAuth, Token};
 use crate::config::{self, Paths, Settings};
 use crate::engine::{Control, Engine, Playback};
 use crate::files;
+use crate::import;
 use crate::model::*;
 use crate::plan;
 use crate::soloist::{self, InstallError, Step};
-use crate::store::{Backup, Span, Stats, Store, csv_line};
+use crate::stats::{Detail, Focus, Heard, Span, Stats};
+use crate::store::{Backup, Origin, Store, csv_line};
 use anyhow::{Context, Result, anyhow, bail};
 use eframe::egui::ColorImage;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -59,7 +62,11 @@ pub struct Shown {
 }
 
 pub enum Cmd {
-    LoginWeb(String),
+    LoginWeb {
+        client_id: String,
+        /// Also ask for the songs played on other devices.
+        recent: bool,
+    },
     /// Downloads the current Soloist; `trust` accepts one without Spotify's signature.
     InstallSoloist {
         trust: bool,
@@ -116,6 +123,10 @@ pub enum Cmd {
         on: bool,
     },
     Stats(Span),
+    Detail(Focus),
+    History(String),
+    /// Files, folders or the ZIP from Spotify's "Download your data".
+    Import(Vec<PathBuf>),
     ClearStats,
     ExportStats,
     ExportList {
@@ -169,6 +180,14 @@ pub enum Evt {
     Scanning(Option<(usize, usize)>),
     Playback(Box<Playback>),
     Stats(Box<Stats>),
+    Detail(Option<Box<Detail>>),
+    History {
+        search: String,
+        rows: Vec<Heard>,
+    },
+    Importing(bool),
+    /// The listening history grew by itself.
+    HistoryChanged,
     Backups(Vec<Backup>),
     Cover(String, Option<ColorImage>),
     Notice(Tone, String),
@@ -284,12 +303,27 @@ impl Shared {
             }
             _ => (self.emit)(Evt::WebLogin(None)),
         }
+        let s = self.clone();
+        tokio::spawn(async move {
+            // The saved login needs a moment first.
+            let start = tokio::time::Instant::now() + Duration::from_secs(20);
+            let mut hourly = tokio::time::interval_at(start, Duration::from_secs(3600));
+            loop {
+                hourly.tick().await;
+                if s.settings.read().unwrap().elsewhere
+                    && let Err(e) = s.recent().await
+                {
+                    // Not worth a message every hour; the settings show the last success.
+                    log::warn!("other devices: {e:#}");
+                }
+            }
+        });
         let mut login: Option<JoinHandle<()>> = None;
         while let Some(cmd) = rx.recv().await {
             match cmd {
                 Cmd::Control(c) => drop(self.engine.send(c)),
                 Cmd::StopEdit => self.stop_edit.store(true, Ordering::Relaxed),
-                Cmd::LoginWeb(id) => {
+                Cmd::LoginWeb { client_id, recent } => {
                     // A second click starts over and frees the port of the first attempt.
                     if let Some(old) = login.take() {
                         old.abort();
@@ -298,7 +332,7 @@ impl Shared {
                     let s = self.clone();
                     login = Some(tokio::spawn(async move {
                         (s.emit)(Evt::LoginRunning(true));
-                        let r = s.clone().login_web(id).await;
+                        let r = s.clone().login_web(client_id, recent).await;
                         (s.emit)(Evt::LoginRunning(false));
                         if let Err(e) = &r {
                             log::error!("login: {e:#}");
@@ -346,32 +380,33 @@ impl Shared {
 
     // ---- login ------------------------------------------------------------------------------
 
-    fn oauth(&self, client_id: String) -> OAuth {
+    fn oauth(&self, client_id: String, recent: bool) -> OAuth {
         OAuth {
             http: self.http.clone(),
             accounts: self.ends.accounts.clone(),
             client_id,
             redirect: auth::WEB_API_REDIRECT,
-            scopes: auth::WEB_API_SCOPES,
+            scopes: if recent { auth::WEB_API_SCOPES_AND_RECENT } else { auth::WEB_API_SCOPES },
         }
     }
 
     fn use_token(&self, token: Token) {
-        let api = Api::new(self.ends.api.clone(), self.oauth(self.client_id()), token, self.paths.token());
+        let api = Api::new(self.ends.api.clone(), self.oauth(self.client_id(), false), token, self.paths.token());
         *self.api.write().unwrap() = Some(Arc::new(api));
     }
 
-    async fn login_web(self: Arc<Self>, id: String) -> Result<()> {
+    async fn login_web(self: Arc<Self>, id: String, recent: bool) -> Result<()> {
         let id = id.trim().to_owned();
         if id.len() != 32 || !id.chars().all(|c| c.is_ascii_hexdigit()) {
             bail!("Die Client-ID besteht aus 32 Zeichen (0–9, a–f)");
         }
-        let token = self.oauth(id.clone()).login(self.ends.browser).await?;
+        let token = self.oauth(id.clone(), recent).login(self.ends.browser).await?;
         config::write_json(&self.paths.token(), &token)?;
         self.settings.write().unwrap().client_id = id;
         self.use_token(token);
         log::info!("token received, loading the library");
-        self.library(true).await
+        self.library(true).await?;
+        if recent { self.recent().await } else { Ok(()) }
     }
 
     // ---- Soloist ------------------------------------------------------------------------------
@@ -628,9 +663,25 @@ impl Shared {
                 (self.emit)(Evt::Stats(Box::new(self.store.stats(span)?)));
                 Ok(())
             }
+            Cmd::Detail(focus) => {
+                (self.emit)(Evt::Detail(self.store.detail(focus)?.map(Box::new)));
+                Ok(())
+            }
+            Cmd::History(search) => {
+                let rows = self.store.history(&search, 5000)?;
+                (self.emit)(Evt::History { search, rows });
+                Ok(())
+            }
+            Cmd::Import(paths) => {
+                (self.emit)(Evt::Importing(true));
+                let s = self.clone();
+                let r = tokio::task::spawn_blocking(move || s.import(&paths)).await;
+                (self.emit)(Evt::Importing(false));
+                r?
+            }
             Cmd::ClearStats => {
                 self.store.clear_plays()?;
-                (self.emit)(Evt::Stats(Box::default()));
+                (self.emit)(Evt::HistoryChanged);
                 self.notice(Tone::Good, "Hörverlauf gelöscht");
                 Ok(())
             }
@@ -689,7 +740,7 @@ impl Shared {
                 (self.emit)(Evt::WebLogin(None));
                 Ok(())
             }
-            Cmd::Control(_) | Cmd::StopEdit | Cmd::LoginWeb(_) => {
+            Cmd::Control(_) | Cmd::StopEdit | Cmd::LoginWeb { .. } => {
                 unreachable!("handled by run")
             }
         }
@@ -895,6 +946,37 @@ impl Shared {
     }
 
     // ---- files --------------------------------------------------------------------------------
+
+    fn import(&self, paths: &[PathBuf]) -> Result<()> {
+        let found = import::read(paths).context("Import nicht möglich")?;
+        let podcasts = found.skipped;
+        let (mut read, mut added) = (0, 0);
+        // The precise export first, so that the other one only fills the gaps.
+        for (origin, rows) in found.parts() {
+            read += rows.len();
+            added += self.store.add_foreign(origin, &rows)?;
+        }
+        let mut text = format!("{added} Einträge übernommen");
+        if read > added {
+            text += &format!(", {} waren schon bekannt", read - added);
+        }
+        if podcasts > 0 {
+            text += &format!(", {podcasts} Podcasts, Videos oder Songs ohne Titel ausgelassen");
+        }
+        self.notice(Tone::Good, text);
+        (self.emit)(Evt::HistoryChanged);
+        Ok(())
+    }
+
+    /// Adds what was heard on other devices.
+    async fn recent(&self) -> Result<()> {
+        let Ok(api) = self.api() else { return Ok(()) };
+        let rows = api.recent().await?;
+        if self.store.add_foreign(Origin::Recent, &rows)? > 0 {
+            (self.emit)(Evt::HistoryChanged);
+        }
+        Ok(())
+    }
 
     fn export(&self, name: &str, csv: &str) -> Result<()> {
         let dir = directories::UserDirs::new()

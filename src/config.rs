@@ -80,6 +80,8 @@ pub struct Settings {
     pub audio_cache_mb: u64,
     pub volume: f32,
     pub record_history: bool,
+    /// Ask Spotify every hour what was played on other devices.
+    pub elsewhere: bool,
     /// Folders with the user's own music.
     pub music: Vec<PathBuf>,
     pub look: Look,
@@ -93,6 +95,7 @@ impl Default for Settings {
             audio_cache_mb: 512,
             volume: 0.7,
             record_history: true,
+            elsewhere: false,
             music: Vec::new(),
             look: Look::System,
         }

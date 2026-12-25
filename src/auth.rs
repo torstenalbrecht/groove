@@ -20,6 +20,18 @@ pub const WEB_API_SCOPES: &[&str] = &[
     "user-follow-read",
     "user-follow-modify",
 ];
+/// The same plus the list of recently played songs, only requested if the user wants that.
+pub const WEB_API_SCOPES_AND_RECENT: &[&str] = &[
+    "playlist-read-private",
+    "playlist-read-collaborative",
+    "playlist-modify-private",
+    "playlist-modify-public",
+    "user-library-read",
+    "user-library-modify",
+    "user-follow-read",
+    "user-follow-modify",
+    "user-read-recently-played",
+];
 
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 

@@ -1,9 +1,8 @@
-//! Local SQLite database: listening history and playlist backups. Nothing leaves this computer.
+//! Local SQLite database: listening history, copies of the library and playlist backups. Nothing leaves this computer.
 
 use crate::files::{Entry, Scan, Stamp};
 use crate::model::Track;
 use anyhow::Result;
-use chrono::{Datelike, Duration, Local, NaiveDate};
 use rusqlite::{Connection, params};
 use serde::{Serialize, de::DeserializeOwned};
 use std::collections::HashMap;
@@ -24,35 +23,29 @@ pub fn counts(heard_ms: u64, duration_ms: u64) -> bool {
     heard_ms >= 30_000.min(duration_ms / 2).max(1)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum Span {
-    Week,
-    #[default]
-    Month,
-    Year,
-    All,
+/// Where an entry of the history comes from; a higher number is more precise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Origin {
+    /// Spotify's list of recent songs, asked for by Groove or your_spotify, without the time really heard.
+    Recent = 1,
+    /// "Account data": to the minute, without albums.
+    Account = 2,
+    /// "Extended streaming history".
+    Extended = 3,
+    Groove = 9,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Ranked {
+/// An entry that Groove did not record itself.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Foreign {
+    pub started_at: i64,
+    pub heard_ms: u64,
+    /// 0 if unknown.
+    pub duration_ms: u32,
+    pub uri: String,
     pub name: String,
-    pub detail: String,
-    pub plays: u32,
-    pub ms: u64,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct Stats {
-    pub span: Span,
-    pub ms: u64,
-    pub plays: u32,
-    pub songs: u32,
-    pub artists: u32,
-    /// (label, listening time); days for week and month, months otherwise.
-    pub bars: Vec<(String, u64)>,
-    pub hours: [u64; 24],
-    pub top_songs: Vec<Ranked>,
-    pub top_artists: Vec<Ranked>,
+    pub artists: Vec<String>,
+    pub album: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -107,18 +100,28 @@ impl Store {
                  json TEXT NOT NULL
              );",
         )?;
+        // Databases from before 0.4 know only Groove's own entries.
+        if db.prepare("SELECT origin FROM plays LIMIT 0").is_err() {
+            db.execute("ALTER TABLE plays ADD COLUMN origin INTEGER NOT NULL DEFAULT 9", [])?;
+        }
         Ok(Store(Mutex::new(db)))
     }
 
-    fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
+    pub(crate) fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn add_play(&self, p: &Play) -> Result<()> {
         let names: Vec<&str> = p.track.artists.iter().map(|a| a.name.as_str()).collect();
-        self.db().execute(
-            "INSERT INTO plays (started_at, heard_ms, duration_ms, counted, uri, name, artists, album)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        let db = self.db();
+        // Spotify may already have reported the same playback, with less detail.
+        db.execute(
+            "DELETE FROM plays WHERE origin = ?1 AND uri = ?2 AND abs(started_at - ?3) <= 120 + ?4 / 1000",
+            params![Origin::Recent as i64, p.track.uri, p.started_at, p.heard_ms as i64],
+        )?;
+        db.execute(
+            "INSERT INTO plays (started_at, heard_ms, duration_ms, counted, uri, name, artists, album, origin)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 p.started_at,
                 p.heard_ms as i64,
@@ -128,6 +131,7 @@ impl Store {
                 p.track.name,
                 serde_json::to_string(&names)?,
                 p.track.album.name,
+                Origin::Groove as i64,
             ],
         )?;
         Ok(())
@@ -138,88 +142,96 @@ impl Store {
         Ok(())
     }
 
-    pub fn stats(&self, span: Span) -> Result<Stats> {
-        self.stats_at(span, Local::now().date_naive())
-    }
-
-    fn stats_at(&self, span: Span, today: NaiveDate) -> Result<Stats> {
-        let db = self.db();
-        let first: Option<String> =
-            db.query_row("SELECT min(date(started_at, 'unixepoch', 'localtime')) FROM plays", [], |r| r.get(0))?;
-        let from = match span {
-            Span::Week => today - Duration::days(6),
-            Span::Month => today - Duration::days(29),
-            Span::Year => month_back(today, 11),
-            Span::All => first.and_then(|f| f.parse().ok()).unwrap_or(today),
+    /// Adds foreign entries and returns how many were new.
+    ///
+    /// The same moment can be known from several sources. Groove's own entries win, then the more
+    /// precise export; within the period of a better source, worse ones are left out.
+    pub fn add_foreign(&self, origin: Origin, rows: &[Foreign]) -> Result<usize> {
+        let (Some(from), Some(to)) = (rows.iter().map(|r| r.started_at).min(), rows.iter().map(|r| r.started_at).max())
+        else {
+            return Ok(0);
         };
-        let since = from.format("%Y-%m-%d").to_string();
-        const RANGE: &str = "date(started_at, 'unixepoch', 'localtime') >= ?1";
-
-        let mut s = Stats { span, ..Default::default() };
-        (s.ms, s.plays, s.songs) = db.query_row(
-            &format!(
-                "SELECT coalesce(sum(heard_ms), 0), coalesce(sum(counted), 0),
-                        count(DISTINCT CASE WHEN counted THEN uri END) FROM plays WHERE {RANGE}"
-            ),
-            [&since],
-            |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?, r.get(2)?)),
-        )?;
-        s.artists = db.query_row(
-            &format!("SELECT count(DISTINCT a.value) FROM plays, json_each(artists) a WHERE counted AND {RANGE}"),
-            [&since],
-            |r| r.get(0),
-        )?;
-
-        let daily = matches!(span, Span::Week | Span::Month);
-        let key = if daily { "%Y-%m-%d" } else { "%Y-%m" };
-        let mut q = db.prepare(&format!(
-            "SELECT strftime('{key}', started_at, 'unixepoch', 'localtime'), sum(heard_ms)
-             FROM plays WHERE {RANGE} GROUP BY 1"
-        ))?;
-        let found = q
-            .query_map([&since], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)))?
-            .collect::<Result<std::collections::HashMap<_, _>, _>>()?;
-        let mut d = if daily { from } else { from.with_day(1).unwrap_or(from) };
-        while d <= today {
-            let label = if daily { d.format("%d.%m.") } else { d.format("%m/%y") }.to_string();
-            s.bars.push((label, found.get(&d.format(key).to_string()).copied().unwrap_or(0)));
-            d = if daily { d + Duration::days(1) } else { month_back(d, -1) };
+        let key = |name: &str, artist: &str| (name.to_lowercase(), artist.to_lowercase());
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        if origin >= Origin::Account {
+            tx.execute(
+                "DELETE FROM plays WHERE origin < ?1 AND started_at BETWEEN ?2 AND ?3",
+                params![origin as i64, from, to],
+            )?;
         }
-
-        let mut q = db.prepare(&format!(
-            "SELECT CAST(strftime('%H', started_at, 'unixepoch', 'localtime') AS INTEGER), sum(heard_ms)
-             FROM plays WHERE {RANGE} GROUP BY 1"
-        ))?;
-        for row in q.query_map([&since], |r| Ok((r.get::<_, usize>(0)?, r.get::<_, i64>(1)?)))? {
-            let (h, ms) = row?;
-            s.hours[h % 24] = ms as u64;
+        // Songs that are already there around the same time, and periods with better data.
+        type Seen = Vec<(i64, i64, bool)>;
+        let mut present: HashMap<(String, String), Seen> = HashMap::new();
+        let mut covered: Vec<(i64, i64)> = Vec::new();
+        {
+            let mut q = tx.prepare(
+                "SELECT name, coalesce(json_extract(artists, '$[0]'), ''), started_at, heard_ms, origin = ?1
+                 FROM plays WHERE started_at BETWEEN ?2 - 86400 AND ?3 + 86400",
+            )?;
+            let mut found = q.query(params![origin as i64, from, to])?;
+            while let Some(r) = found.next()? {
+                let k = key(&r.get::<_, String>(0)?, &r.get::<_, String>(1)?);
+                present.entry(k).or_default().push((r.get(2)?, r.get(3)?, r.get(4)?));
+            }
+            let mut q = tx.prepare(
+                "SELECT min(started_at), max(started_at) FROM plays WHERE origin > ?1 AND origin < 9 GROUP BY origin",
+            )?;
+            for span in q.query_map([origin as i64], |r| Ok((r.get(0)?, r.get(1)?)))? {
+                covered.push(span?);
+            }
         }
-
-        let ranked = |sql: &str| -> Result<Vec<Ranked>> {
-            let mut q = db.prepare(sql)?;
-            let rows = q.query_map([&since], |r| {
-                Ok(Ranked { name: r.get(0)?, detail: r.get(1)?, plays: r.get(2)?, ms: r.get::<_, i64>(3)? as u64 })
-            })?;
-            Ok(rows.collect::<Result<_, _>>()?)
-        };
-        s.top_songs = ranked(&format!(
-            "SELECT name, coalesce((SELECT group_concat(value, ', ') FROM json_each(artists)), ''), sum(counted) n, sum(heard_ms) ms
-             FROM plays WHERE {RANGE} GROUP BY uri HAVING n > 0 ORDER BY n DESC, ms DESC LIMIT 25"
-        ))?;
-        s.top_artists = ranked(&format!(
-            "SELECT a.value, '', sum(counted) n, sum(heard_ms) ms
-             FROM plays, json_each(artists) a WHERE {RANGE}
-             GROUP BY a.value HAVING n > 0 ORDER BY n DESC, ms DESC LIMIT 25"
-        ))?;
-        Ok(s)
+        let mut added = 0;
+        {
+            let mut insert = tx.prepare(
+                "INSERT INTO plays (started_at, heard_ms, duration_ms, counted, uri, name, artists, album, origin)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )?;
+            for r in rows {
+                if covered.iter().any(|(a, b)| (*a..=*b).contains(&r.started_at)) {
+                    continue;
+                }
+                let k = key(&r.name, r.artists.first().map_or("", String::as_str));
+                let near = present.entry(k).or_default();
+                let known = near.iter().any(|&(at, heard, same)| {
+                    if same {
+                        // One song in a loop is several entries, so be strict.
+                        at == r.started_at && heard == r.heard_ms as i64
+                    } else {
+                        // The other source may report the beginning or the end of the song.
+                        (at - r.started_at).abs() <= 120 + (heard.max(r.heard_ms as i64)) / 1000
+                    }
+                });
+                if known {
+                    continue;
+                }
+                near.push((r.started_at, r.heard_ms as i64, true));
+                let whole = if r.duration_ms == 0 { u64::MAX } else { r.duration_ms.into() };
+                insert.execute(params![
+                    r.started_at,
+                    r.heard_ms as i64,
+                    r.duration_ms,
+                    counts(r.heard_ms, whole),
+                    r.uri,
+                    r.name,
+                    serde_json::to_string(&r.artists)?,
+                    r.album,
+                    origin as i64,
+                ])?;
+                added += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(added)
     }
 
     pub fn plays_csv(&self) -> Result<String> {
         let db = self.db();
-        let mut out = String::from("gestartet,gehoert_s,laenge_s,gezaehlt,titel,kuenstler,album,uri\n");
+        let mut out = String::from("gestartet,gehoert_s,laenge_s,gezaehlt,titel,kuenstler,album,uri,quelle\n");
         let mut q = db.prepare(
             "SELECT strftime('%Y-%m-%dT%H:%M:%SZ', started_at, 'unixepoch'), heard_ms, duration_ms, counted, name,
-                    (SELECT group_concat(value, '; ') FROM json_each(artists)), album, uri
+                    (SELECT group_concat(value, '; ') FROM json_each(artists)), album, uri,
+                    CASE origin WHEN 9 THEN 'groove' WHEN 1 THEN 'abfrage' ELSE 'import' END
              FROM plays ORDER BY started_at",
         )?;
         let mut rows = q.query([])?;
@@ -233,6 +245,7 @@ impl Store {
                 r.get::<_, Option<String>>(5)?.unwrap_or_default(),
                 r.get(6)?,
                 r.get(7)?,
+                r.get(8)?,
             ];
             csv_line(&mut out, &line);
         }
@@ -347,11 +360,6 @@ impl Store {
     }
 }
 
-fn month_back(d: NaiveDate, n: i32) -> NaiveDate {
-    let m = d.year() * 12 + d.month0() as i32 - n;
-    NaiveDate::from_ymd_opt(m.div_euclid(12), m.rem_euclid(12) as u32 + 1, 1).unwrap_or(d)
-}
-
 pub fn csv_line(out: &mut String, cells: &[String]) {
     for (i, c) in cells.iter().enumerate() {
         if i > 0 {
@@ -372,51 +380,113 @@ pub fn csv_line(out: &mut String, cells: &[String]) {
 mod tests {
     use super::*;
     use crate::model::Named;
-    use chrono::TimeZone;
     use std::sync::Arc;
 
-    fn play(name: &str, artists: &[&str], day: u32, hour: u32, heard_ms: u64) -> Play {
-        let at = Local.with_ymd_and_hms(2026, 12, day, hour, 0, 0).unwrap().timestamp();
-        Play {
-            track: Arc::new(Track {
-                uri: format!("spotify:track:{name}"),
-                name: name.into(),
-                artists: artists.iter().map(|a| Named { id: String::new(), name: a.to_string() }).collect(),
-                duration_ms: 200_000,
-                ..Default::default()
-            }),
-            started_at: at,
-            heard_ms,
+    const DAY: i64 = 86_400;
+    const T0: i64 = 1_760_000_000;
+
+    fn row(at: i64, name: &str, heard_s: u64) -> Foreign {
+        Foreign {
+            started_at: T0 + at,
+            heard_ms: heard_s * 1000,
+            duration_ms: 0,
+            uri: String::new(),
+            name: name.into(),
+            artists: vec!["Band".into()],
+            album: String::new(),
+        }
+    }
+
+    fn all(s: &Store) -> Vec<(i64, String, i64)> {
+        let db = s.db();
+        let mut q = db.prepare("SELECT started_at, name, origin FROM plays ORDER BY started_at, name").unwrap();
+        let rows = q.query_map([], |r| Ok((r.get::<_, i64>(0)? - T0, r.get(1)?, r.get(2)?))).unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    fn own(at: i64, name: &str) -> Play {
+        let track = Track {
+            uri: "u".into(),
+            name: name.into(),
+            artists: vec![Named { id: String::new(), name: "Band".into() }],
+            duration_ms: 200_000,
+            ..Default::default()
+        };
+        Play { track: Arc::new(track), started_at: T0 + at, heard_ms: 200_000 }
+    }
+
+    #[test]
+    fn upgrades_databases_from_before_0_4() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(
+            "CREATE TABLE plays (id INTEGER PRIMARY KEY, started_at INTEGER NOT NULL, heard_ms INTEGER NOT NULL,
+             duration_ms INTEGER NOT NULL, counted INTEGER NOT NULL, uri TEXT NOT NULL, name TEXT NOT NULL,
+             artists TEXT NOT NULL, album TEXT NOT NULL);
+             INSERT INTO plays VALUES (1, 1760000000, 200000, 200000, 1, 'u', 'A', '[\"Band\"]', '');",
+        )
+        .unwrap();
+        drop(old);
+        for _ in 0..2 {
+            let s = Store::open(&path).unwrap();
+            assert_eq!(all(&s), [(0, "A".into(), 9)]);
         }
     }
 
     #[test]
-    fn statistics_add_up() {
+    fn importing_twice_changes_nothing() {
         let s = Store::memory();
-        let today = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
-        s.add_play(&play("A", &["X", "Y"], 23, 9, 200_000)).unwrap();
-        s.add_play(&play("A", &["X", "Y"], 22, 9, 100_000)).unwrap();
-        s.add_play(&play("B", &["X"], 22, 21, 10_000)).unwrap(); // skipped
-        s.add_play(&play("C", &["Z"], 1, 21, 50_000)).unwrap(); // outside the week
-
-        let w = s.stats_at(Span::Week, today).unwrap();
-        assert_eq!((w.ms, w.plays, w.songs, w.artists), (310_000, 2, 1, 2));
-        assert_eq!(w.bars.len(), 7);
-        assert_eq!(w.bars[6], ("23.12.".into(), 200_000));
-        assert_eq!(w.bars[5].1, 110_000);
-        assert_eq!((w.hours[9], w.hours[21]), (300_000, 10_000));
-        assert_eq!(w.top_songs[0].detail, "X, Y");
-        assert_eq!(w.top_artists.len(), 2);
-
-        assert_eq!(s.stats_at(Span::Month, today).unwrap().plays, 3);
-        let y = s.stats_at(Span::Year, today).unwrap();
-        assert_eq!((y.bars.len(), y.bars[0].0.as_str(), y.bars[11].0.as_str()), (12, "01/26", "12/26"));
-        assert_eq!(s.stats_at(Span::All, today).unwrap().bars.len(), 1);
+        // The same song twice within a minute is real: started, restarted.
+        let rows = [row(0, "A", 20), row(30, "A", 200), row(300, "B", 5)];
+        assert_eq!(s.add_foreign(Origin::Extended, &rows).unwrap(), 3);
+        assert_eq!(s.add_foreign(Origin::Extended, &rows).unwrap(), 0);
+        let counted: i64 = s.db().query_row("SELECT sum(counted) FROM plays", [], |r| r.get(0)).unwrap();
+        assert_eq!(counted, 1);
     }
 
     #[test]
-    fn empty_history_is_fine() {
-        assert_eq!(Store::memory().stats(Span::All).unwrap().plays, 0);
+    fn own_entries_win_over_imported_ones() {
+        let s = Store::memory();
+        s.add_play(&own(0, "A")).unwrap();
+        assert_eq!(s.add_foreign(Origin::Extended, &[row(4, "a", 198), row(900, "A", 100)]).unwrap(), 1);
+        assert_eq!(all(&s), [(0, "A".into(), 9), (900, "A".into(), 3)]);
+    }
+
+    #[test]
+    fn better_sources_replace_worse_ones() {
+        let s = Store::memory();
+        s.add_foreign(Origin::Recent, &[row(60, "A", 200), row(9 * DAY, "Z", 200)]).unwrap();
+        s.add_foreign(Origin::Account, &[row(0, "A", 180), row(DAY, "B", 100)]).unwrap();
+        assert_eq!(all(&s), [(0, "A".into(), 2), (DAY, "B".into(), 2), (9 * DAY, "Z".into(), 1)]);
+        s.add_foreign(Origin::Extended, &[row(-DAY, "0", 100), row(5, "A", 180), row(2 * DAY, "C", 100)]).unwrap();
+        let names = |s: &Store| all(s).into_iter().map(|r| format!("{}{}", r.1, r.2)).collect::<Vec<_>>();
+        assert_eq!(names(&s), ["03", "A3", "C3", "Z1"]);
+        // The other way round: nothing sneaks back in.
+        assert_eq!(s.add_foreign(Origin::Account, &[row(DAY, "B", 100), row(3 * DAY, "D", 100)]).unwrap(), 1);
+        assert_eq!(names(&s), ["03", "A3", "C3", "D2", "Z1"]);
+    }
+
+    #[test]
+    fn a_song_in_a_loop_counts_every_time() {
+        let s = Store::memory();
+        let rows = [row(0, "A", 200), row(200, "A", 200), row(400, "A", 200)];
+        assert_eq!(s.add_foreign(Origin::Recent, &rows).unwrap(), 3);
+        assert_eq!(s.add_foreign(Origin::Recent, &rows).unwrap(), 0);
+    }
+
+    #[test]
+    fn recent_songs_are_not_counted_twice() {
+        let s = Store::memory();
+        s.add_play(&own(0, "A")).unwrap();
+        // Spotify reports the end of the song that Groove played.
+        assert_eq!(s.add_foreign(Origin::Recent, &[row(200, "A", 200)]).unwrap(), 0);
+        let later = Foreign { uri: "u".into(), ..row(5000, "A", 200) };
+        assert_eq!(s.add_foreign(Origin::Recent, &[later]).unwrap(), 1);
+        assert_eq!(s.add_foreign(Origin::Recent, &[row(5000, "A", 200)]).unwrap(), 0);
+        // Groove notes a song when it ends, which may be after Spotify was asked.
+        s.add_play(&own(4950, "A")).unwrap();
+        assert_eq!(all(&s), [(0, "A".into(), 9), (4950, "A".into(), 9)]);
     }
 
     #[test]

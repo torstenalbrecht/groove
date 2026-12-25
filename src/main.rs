@@ -11,10 +11,12 @@ mod fake;
 #[cfg(test)]
 mod fake_soloist;
 mod files;
+mod import;
 mod model;
 mod plan;
 mod queue;
 mod soloist;
+mod stats;
 mod store;
 #[cfg(test)]
 mod tests;

@@ -1,6 +1,6 @@
 [package]
 name = "groove"
-version = "0.3.0"
+version = "0.4.1"
 edition = "2024"
 rust-version = "1.92"
 description = "Schlanker Spotify-Player für den Desktop: Musik, Playlists, lokale Hörstatistik"
@@ -32,6 +32,7 @@ tar = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "fs", "net", "process", "io-util", "sync", "time", "macros"] }
 tokio-tungstenite = "0.30"
 url = "2"
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [features]
 # Local stand-in for Spotify with invented music: `cargo run --features demo -- --demo`

@@ -3,6 +3,7 @@
 mod bar;
 mod list;
 mod pages;
+mod statistics;
 pub mod theme;
 
 use crate::backend::{Backend, Cmd, Evt, Shown, Source, Tone};
@@ -10,7 +11,8 @@ use crate::config::{Look, Settings};
 use crate::engine::{Control, Playback};
 use crate::model::*;
 use crate::soloist::Step;
-use crate::store::{Backup, Span, Stats};
+use crate::stats::{Detail, Heard, Ranked, Span, Stats};
+use crate::store::Backup;
 use eframe::egui::{self, Align, Frame, Key, Layout, Margin, Modifiers, Panel, Rect, Sense, Stroke, Ui, pos2, vec2};
 use list::{Ask, Dragged, SongList, Target};
 use std::collections::{HashMap, HashSet};
@@ -30,6 +32,15 @@ pub enum Page {
     Settings,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Overview,
+    Songs,
+    Artists,
+    Albums,
+    History,
+}
+
 impl Page {
     fn needs_spotify(&self) -> bool {
         !matches!(self, Page::Songs(Source::Files) | Page::Stats | Page::Settings)
@@ -37,7 +48,7 @@ impl Page {
 }
 
 enum Dialog {
-    NewPlaylist { name: String, with_songs: bool },
+    NewPlaylist { name: String, tracks: Vec<std::sync::Arc<Track>> },
     Rename { id: String, name: String },
     Delete { id: String, name: String, own: bool },
     Sort { steps: usize, target: Vec<usize> },
@@ -97,6 +108,11 @@ pub struct App {
 
     stats: Option<Box<Stats>>,
     span: Span,
+    tab: Tab,
+    detail: Option<Box<Detail>>,
+    history: Vec<Heard>,
+    history_search: String,
+    importing: bool,
     backups: Option<Vec<Backup>>,
 
     covers: HashMap<String, (Option<egui::TextureHandle>, f64)>,
@@ -159,6 +175,11 @@ impl App {
             scanning: None,
             stats: None,
             span: Span::Month,
+            tab: Tab::Overview,
+            detail: None,
+            history: Vec::new(),
+            history_search: String::new(),
+            importing: false,
             backups: None,
             covers: HashMap::new(),
             world_font: false,
@@ -237,7 +258,10 @@ impl App {
                     self.backend.send(Cmd::Find(self.query.clone()));
                 }
             }
-            Page::Stats => self.backend.send(Cmd::Stats(self.span)),
+            Page::Stats => {
+                self.detail = None;
+                self.load_stats();
+            }
             Page::Backups => self.backend.send(Cmd::Backups),
             Page::Albums | Page::Artists | Page::Settings => {}
         }
@@ -279,6 +303,26 @@ impl App {
             }
         }
         self.backend.send(Cmd::Settings(self.settings.clone()));
+    }
+
+    fn load_stats(&mut self) {
+        self.backend.send(Cmd::Stats(self.span));
+        self.backend.send(Cmd::History(self.history_search.clone()));
+    }
+
+    fn pick_import(&mut self) {
+        let dialog = rfd::FileDialog::new()
+            .set_title("Export von Spotify oder your_spotify auswählen")
+            .add_filter("Export von Spotify", &["zip", "json", "jsonl"]);
+        if let Some(files) = dialog.pick_files() {
+            self.backend.send(Cmd::Import(files));
+        }
+    }
+
+    /// Songs from the statistics, for a new playlist.
+    fn ranked_tracks(list: &[Ranked]) -> Vec<std::sync::Arc<Track>> {
+        let track = |r: &Ranked| Track { uri: r.uri.clone(), name: r.name.clone(), ..Default::default() };
+        list.iter().filter(|r| r.uri.starts_with("spotify:track:")).map(|r| track(r).into()).collect()
     }
 
     fn pick_music(&mut self) {
@@ -442,7 +486,24 @@ impl App {
                     self.title = title;
                 }
             }
-            Evt::Stats(s) => self.stats = Some(s),
+            Evt::Stats(s) => {
+                let names = s.top_songs.iter().chain(&s.top_albums).flat_map(|r| [r.name.as_str(), &r.detail]);
+                self.look_for_scripts(ctx, names);
+                self.stats = Some(s);
+            }
+            Evt::Detail(d) => self.detail = d,
+            Evt::History { search, rows } => {
+                if search == self.history_search {
+                    self.look_for_scripts(ctx, rows.iter().map(|h| h.name.as_str()));
+                    self.history = rows;
+                }
+            }
+            Evt::Importing(on) => self.importing = on,
+            Evt::HistoryChanged => {
+                if self.page == Page::Stats {
+                    self.load_stats();
+                }
+            }
             Evt::Backups(b) => self.backups = Some(b),
             Evt::Cover(url, image) => {
                 let texture = image.map(|i| ctx.load_texture(&url, i, egui::TextureOptions::LINEAR));
@@ -496,7 +557,7 @@ impl App {
                 Ask::Move { before } => self.move_selected(before),
                 Ask::AddTo { id, name } => self.add_selected(id, name),
                 Ask::AddToNew => {
-                    self.dialog = Some(Dialog::NewPlaylist { name: String::new(), with_songs: true });
+                    self.dialog = Some(Dialog::NewPlaylist { name: String::new(), tracks: self.list.picked() });
                 }
                 Ask::Like => {
                     self.backend.send(Cmd::Save { tracks: self.list.picked(), saved: true });
@@ -642,7 +703,7 @@ impl App {
             ui.label(egui::RichText::new("Playlists").font(theme::strong(13.0)).color(p.weak));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.add(IconButton::new(icon::PLUS, "Neue Playlist").size(16.0)).clicked() {
-                    self.dialog = Some(Dialog::NewPlaylist { name: String::new(), with_songs: false });
+                    self.dialog = Some(Dialog::NewPlaylist { name: String::new(), tracks: Vec::new() });
                 }
                 let here = self.page == Page::Backups;
                 if ui.add(IconButton::new(icon::RESTORE, "Sicherungen").size(16.0).active(here)).clicked() {
@@ -806,9 +867,8 @@ impl App {
 
     fn confirm(&mut self, d: &Dialog) {
         match d {
-            Dialog::NewPlaylist { name, with_songs } => {
-                let tracks = if *with_songs { self.list.picked() } else { Vec::new() };
-                self.backend.send(Cmd::Create { name: name.trim().to_owned(), tracks });
+            Dialog::NewPlaylist { name, tracks } => {
+                self.backend.send(Cmd::Create { name: name.trim().to_owned(), tracks: tracks.clone() });
             }
             Dialog::Rename { id, name } => {
                 self.backend.send(Cmd::Rename { id: id.clone(), name: name.trim().to_owned() });
@@ -840,7 +900,17 @@ impl eframe::App for App {
         self.shortcuts(&ctx);
         let dropped: Vec<_> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_owned()).collect());
         if !dropped.is_empty() {
-            self.add_music(dropped);
+            // The export from Spotify, or a folder with music.
+            let export = |p: &std::path::PathBuf| {
+                self.page == Page::Stats || p.extension().is_some_and(|e| e == "zip" || e == "json" || e == "jsonl")
+            };
+            let (exports, folders): (Vec<_>, Vec<_>) = dropped.into_iter().partition(export);
+            if !exports.is_empty() {
+                self.backend.send(Cmd::Import(exports));
+            }
+            if !folders.is_empty() {
+                self.add_music(folders);
+            }
         }
         let pane = |fill, x: i8, y: i8| Frame::new().fill(fill).inner_margin(Margin::symmetric(x, y));
         Panel::bottom("player").exact_size(84.0).frame(pane(p.side, 16, 8)).show(ui, |ui| self.player_bar(ui));

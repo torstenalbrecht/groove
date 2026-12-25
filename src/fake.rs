@@ -74,6 +74,8 @@ pub struct World {
     /// Answers for the next requests: status and Retry-After.
     pub faults: VecDeque<(u16, Option<u64>)>,
     pub valid_token: String,
+    /// What the last login asked for.
+    pub scopes: String,
     pub calls: Vec<String>,
 }
 
@@ -107,6 +109,7 @@ pub async fn serve(world: World) -> (String, Shared) {
         .route("/albums/{id}/tracks", get(album_tracks))
         .route("/artists/{id}", get(artist))
         .route("/artists/{id}/albums", get(artist_albums))
+        .route("/me/player/recently-played", get(recent))
         .route("/search", get(search))
         .layer(middleware::from_fn_with_state(world.clone(), gate));
     let app = Router::new()
@@ -167,7 +170,8 @@ fn error(status: u16, message: &str) -> Response {
 }
 
 /// Agrees at once and sends the browser back, like Spotify does for a known app.
-async fn authorize(Query(q): Q) -> axum::response::Redirect {
+async fn authorize(State(w): S, Query(q): Q) -> axum::response::Redirect {
+    w.lock().unwrap().scopes = q.get("scope").cloned().unwrap_or_default();
     let get = |k: &str| q.get(k).cloned().unwrap_or_default();
     axum::response::Redirect::to(&format!("{}?code=ok&state={}", get("redirect_uri"), get("state")))
 }
@@ -307,6 +311,25 @@ async fn liked(State(w): S, Query(q): Q) -> Response {
         json!({"added_at": format!("2026-{:02}-{:02}T08:00:00Z", 12 - i / 28 % 12, 28 - i % 28), "track": w.tracks[u]})
     });
     page(&q, 50, all.collect())
+}
+
+async fn recent(State(w): S) -> Response {
+    let w = w.lock().unwrap();
+    if !w.scopes.contains("user-read-recently-played") {
+        return error(403, "Insufficient client scope");
+    }
+    let now = chrono::Utc::now();
+    let items: Vec<Value> = w
+        .liked
+        .iter()
+        .take(3)
+        .enumerate()
+        .map(|(i, u)| {
+            let at = now - chrono::Duration::minutes(10 + 10 * i as i64);
+            json!({"track": w.tracks[u], "played_at": at.to_rfc3339(), "context": null})
+        })
+        .collect();
+    Json(json!({"items": items, "next": null})).into_response()
 }
 
 async fn my_albums(State(w): S, Query(q): Q) -> Response {
@@ -521,18 +544,30 @@ pub fn invent_history(store: &crate::store::Store, world: &World) -> anyhow::Res
     let tracks: Vec<Arc<crate::model::Track>> =
         world.tracks.values().map(|t| Arc::new(crate::model::Track::parse(t))).collect();
     let now = chrono::Utc::now().timestamp();
-    for day in 0..90i64 {
+    let mut old = Vec::new();
+    for day in 0..1300i64 {
         for _ in 0..rng.random_range(0..16) {
             // Squaring favours the front of the list, so that there are clear favourites.
             let t = &tracks[(rng.random::<f32>().powi(2) * tracks.len() as f32) as usize];
             let hour = [7, 8, 8, 12, 17, 18, 18, 20, 21, 22][rng.random_range(0..10)];
             let at = now - day * 86_400 - now % 86_400 + hour * 3600 + rng.random_range(0..3600);
-            if at < now {
+            if at < now && day < 90 {
                 let heard = if rng.random_bool(0.15) { 12_000 } else { t.duration_ms.into() };
                 store.add_play(&crate::store::Play { track: t.clone(), started_at: at, heard_ms: heard })?;
+            } else if at < now {
+                old.push(crate::store::Foreign {
+                    started_at: at,
+                    heard_ms: t.duration_ms.into(),
+                    duration_ms: 0,
+                    uri: t.uri.clone(),
+                    name: t.name.clone(),
+                    artists: t.artists.iter().map(|a| a.name.clone()).collect(),
+                    album: t.album.name.clone(),
+                });
             }
         }
     }
+    store.add_foreign(crate::store::Origin::Extended, &old)?;
     Ok(())
 }
 

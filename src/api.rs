@@ -4,6 +4,7 @@ use crate::auth::{OAuth, RefreshError, Token};
 use crate::config;
 use crate::model::*;
 use crate::plan;
+use crate::store::Foreign;
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -244,6 +245,27 @@ impl Api {
             artists: list(&first, "artists", Artist::parse),
             playlists: list(&first, "playlists", Playlist::parse),
         })
+    }
+
+    /// The last 50 songs on any device. Spotify keeps no more than that.
+    pub async fn recent(&self) -> Result<Vec<Foreign>> {
+        let v = self.get("/me/player/recently-played", &[("limit", "50".into())]).await?;
+        let items = v["items"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let read = |i: &Value| {
+            let t = Track::parse(&i["track"]);
+            let end = chrono::DateTime::parse_from_rfc3339(i["played_at"].as_str()?).ok()?;
+            // How long the song was really heard is not part of the answer.
+            (t.kind == Kind::Track).then(|| Foreign {
+                started_at: end.timestamp() - i64::from(t.duration_ms) / 1000,
+                heard_ms: t.duration_ms.into(),
+                duration_ms: t.duration_ms,
+                uri: t.uri,
+                name: t.name,
+                artists: t.artists.into_iter().map(|a| a.name).collect(),
+                album: t.album.name,
+            })
+        };
+        Ok(items.iter().filter_map(read).collect())
     }
 
     pub async fn set_saved(&self, uris: &[String], saved: bool) -> Result<()> {

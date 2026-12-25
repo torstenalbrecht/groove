@@ -10,7 +10,6 @@ use crate::engine::Control;
 use crate::model::*;
 use crate::plan;
 use crate::soloist::{KEY_PAGE, Step};
-use crate::store::{Ranked, Span};
 use eframe::egui::{self, Align, Key, Layout, Modifiers, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
 use std::time::Instant;
 
@@ -447,75 +446,6 @@ impl App {
         self.grid(ui, &cards, icon::RECORD);
     }
 
-    // ---- statistics ---------------------------------------------------------------------------------------
-
-    fn stats_page(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Hörstatistik").font(theme::strong(28.0)));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let more = ui.add(IconButton::new(icon::MORE, "Mehr"));
-                egui::Popup::menu(&more).show(|ui| {
-                    if ui.button("Als CSV speichern").clicked() {
-                        self.backend.send(Cmd::ExportStats);
-                    }
-                    if ui.button("Verlauf löschen …").clicked() {
-                        self.dialog = Some(Dialog::ClearHistory);
-                    }
-                });
-                for (name, span) in
-                    [("Gesamt", Span::All), ("12 Monate", Span::Year), ("30 Tage", Span::Month), ("7 Tage", Span::Week)]
-                {
-                    if ui.selectable_label(self.span == span, name).clicked() {
-                        self.span = span;
-                        self.backend.send(Cmd::Stats(span));
-                    }
-                }
-            });
-        });
-        ui.add_space(4.0);
-        let Some(s) = self.stats.take() else { return };
-        if s.ms == 0 {
-            ui.weak(if self.settings.record_history {
-                "In diesem Zeitraum wurde hier noch nichts gehört. Aufgezeichnet wird nur auf diesem Rechner."
-            } else {
-                "Die Aufzeichnung ist in den Einstellungen ausgeschaltet."
-            });
-            self.stats = Some(s);
-            return;
-        }
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            let width = ui.available_width() - 14.0;
-            ui.set_max_width(width);
-            ui.label(RichText::new(long_time(s.ms)).font(theme::strong(40.0)));
-            ui.weak(format!("{} Wiedergaben von {} Songs, {} Künstler", s.plays, s.songs, s.artists));
-            ui.add_space(18.0);
-            let label =
-                if matches!(s.span, Span::Week | Span::Month) { "Hörzeit pro Tag" } else { "Hörzeit pro Monat" };
-            ui.label(RichText::new(label).font(theme::strong(15.0)));
-            bars(ui, "time", &s.bars, 130.0);
-            ui.add_space(18.0);
-            let half = (width - 32.0) / 2.0;
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 32.0;
-                for (title, list) in [("Meistgehörte Songs", &s.top_songs), ("Meistgehörte Künstler", &s.top_artists)]
-                {
-                    ui.vertical(|ui| {
-                        ui.set_width(half);
-                        ui.label(RichText::new(title).font(theme::strong(15.0)));
-                        ui.add_space(4.0);
-                        ranking(ui, &list[..list.len().min(10)]);
-                    });
-                }
-            });
-            ui.add_space(18.0);
-            ui.label(RichText::new("Hörzeit nach Uhrzeit").font(theme::strong(15.0)));
-            let hours: Vec<_> = s.hours.iter().enumerate().map(|(h, ms)| (format!("{h} Uhr"), *ms)).collect();
-            bars(ui, "hours", &hours, 90.0);
-            ui.add_space(12.0);
-        });
-        self.stats = Some(s);
-    }
-
     // ---- backups --------------------------------------------------------------------------------------------
 
     fn backups_page(&mut self, ui: &mut Ui) {
@@ -613,7 +543,8 @@ impl App {
                     let b = theme::primary(ui, "Bei Spotify anmelden");
                     if ui.add_enabled(ok, b).clicked() {
                         self.settings.client_id = self.client_id.trim().to_owned();
-                        self.backend.send(Cmd::LoginWeb(self.settings.client_id.clone()));
+                        let (client_id, recent) = (self.settings.client_id.clone(), self.settings.elsewhere);
+                        self.backend.send(Cmd::LoginWeb { client_id, recent });
                     }
                 });
             }
@@ -639,7 +570,7 @@ impl App {
             });
 
             ui.add_space(14.0);
-            ui.label(RichText::new("Aussehen und Verlauf").font(theme::strong(16.0)));
+            ui.label(RichText::new("Aussehen").font(theme::strong(16.0)));
             ui.horizontal(|ui| {
                 for (look, name) in [(Look::System, "Wie das System"), (Look::Hell, "Hell"), (Look::Dunkel, "Dunkel")] {
                     if ui.radio_value(&mut self.settings.look, look, name).changed() {
@@ -647,7 +578,21 @@ impl App {
                     }
                 }
             });
-            ui.checkbox(&mut self.settings.record_history, "Hörzeiten auf diesem Rechner aufzeichnen");
+
+            ui.add_space(14.0);
+            ui.label(RichText::new("Hörstatistik").font(theme::strong(16.0)));
+            ui.checkbox(&mut self.settings.record_history, "Aufzeichnen, was in Groove läuft (nur auf diesem Rechner)");
+            let r = ui.add_enabled(
+                web && !self.login_running,
+                egui::Checkbox::new(&mut self.settings.elsewhere, "Auch mitzählen, was ich auf anderen Geräten höre"),
+            );
+            if r.changed() && self.settings.elsewhere {
+                // This needs one more permission, hence a new login.
+                let client_id = self.settings.client_id.clone();
+                self.backend.send(Cmd::LoginWeb { client_id, recent: true });
+            }
+            ui.weak("Dafür fragt Groove Spotify einmal pro Stunde nach den letzten 50 Songs, solange es läuft. Beim Einschalten musst du dich einmal neu anmelden.");
+            self.import_hint(ui);
 
             if web || playback {
                 ui.add_space(18.0);
@@ -794,62 +739,4 @@ fn section(ui: &mut Ui, title: &str, ready: bool) {
         let (text, color) = if ready { ("bereit", p.accent) } else { ("noch nicht eingerichtet", p.weak) };
         ui.label(RichText::new(text).color(color));
     });
-}
-
-/// Bars with a hover readout; the tallest one is labelled, and so are a few positions on the axis.
-fn bars(ui: &mut Ui, id: &str, data: &[(String, u64)], height: f32) {
-    let p = theme::palette(ui.ctx());
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height + 36.0), Sense::hover());
-    let plot = Rect::from_min_max(rect.min + vec2(0.0, 18.0), pos2(rect.right(), rect.bottom() - 18.0));
-    let max = data.iter().map(|d| d.1).max().unwrap_or(0).max(1);
-    let peak = data.iter().position(|d| d.1 == max);
-    let step = plot.width() / data.len().max(1) as f32;
-    let wide = (step - 2.0).clamp(1.0, 40.0);
-    let every = (56.0 / step).ceil().max(1.0) as usize;
-    for (i, (label, v)) in data.iter().enumerate() {
-        let x = plot.left() + (i as f32 + 0.5) * step;
-        let slot = Rect::from_center_size(pos2(x, rect.center().y), vec2(step, rect.height()));
-        let r = ui.interact(slot, ui.scope_id().with((id, i)), Sense::hover());
-        let h = plot.height() * *v as f32 / max as f32;
-        let h = if *v > 0 { h.max(2.0) } else { 0.0 };
-        let bar = Rect::from_min_max(pos2(x - wide / 2.0, plot.bottom() - h), pos2(x + wide / 2.0, plot.bottom()));
-        let round = egui::CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 };
-        ui.painter().rect_filled(bar, round, if r.hovered() { p.text } else { p.accent });
-        if peak == Some(i) {
-            let g = line(ui, &long_time(*v), theme::regular(12.0), p.weak, 120.0);
-            let gx = (x - g.size().x / 2.0).clamp(plot.left(), plot.right() - g.size().x);
-            ui.painter().galley(pos2(gx, bar.top() - 17.0), g, p.weak);
-        }
-        if i % every == 0 {
-            let g = line(ui, label, theme::regular(11.5), p.weak, 80.0);
-            let gx = (x - g.size().x / 2.0).clamp(plot.left(), plot.right() - g.size().x);
-            ui.painter().galley(pos2(gx, plot.bottom() + 4.0), g, p.weak);
-        }
-        r.on_hover_text(format!("{label}: {}", long_time(*v)));
-    }
-    ui.painter().hline(plot.x_range(), plot.bottom(), Stroke::new(1.0, p.line));
-}
-
-fn ranking(ui: &mut Ui, list: &[Ranked]) {
-    let p = theme::palette(ui.ctx());
-    ui.spacing_mut().item_spacing.y = 2.0;
-    for (i, r) in list.iter().enumerate() {
-        let tall = if r.detail.is_empty() { 28.0 } else { 40.0 };
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), tall), Sense::hover());
-        let y = rect.center().y;
-        ui.painter().text(pos2(rect.left() + 18.0, y), egui::Align2::RIGHT_CENTER, i + 1, theme::regular(13.0), p.weak);
-        let plays = if r.plays == 1 { "1-mal".to_owned() } else { format!("{}-mal", r.plays) };
-        let n =
-            ui.painter().text(pos2(rect.right(), y), egui::Align2::RIGHT_CENTER, plays, theme::regular(13.0), p.weak);
-        let width = n.left() - rect.left() - 42.0;
-        let g = line(ui, &r.name, theme::regular(14.0), p.text, width);
-        let x = rect.left() + 28.0;
-        if r.detail.is_empty() {
-            ui.painter().galley(pos2(x, y - g.size().y / 2.0), g, p.text);
-        } else {
-            let d = line(ui, &r.detail, theme::regular(12.5), p.weak, width);
-            ui.painter().galley(pos2(x, y - g.size().y + 1.0), g, p.text);
-            ui.painter().galley(pos2(x, y + 1.0), d, p.weak);
-        }
-    }
 }
